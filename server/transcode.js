@@ -204,8 +204,8 @@ function startTranscoding() {
         '-flags', 'low_delay',             // Minimize buffering
         '-probesize', '32',                // Minimal probing for faster startup
         '-analyzeduration', '0',           // No analysis delay
+        // No -thread_queue_size: current ffmpeg only knows it as muxer option and exits with 234 on inputs
         '-i', 'pipe:0',                    // Read from stdin
-        '-thread_queue_size', '512',       // Input thread queue size
 
         // Audio input configuration (pipe:3 = file descriptor 3)
         '-f', 'aac',                       // AAC audio format (ADTS)
@@ -213,7 +213,6 @@ function startTranscoding() {
         '-probesize', '32',                // Minimal probing: every ADTS header states the format,
         '-analyzeduration', '0',           // otherwise ffmpeg waits ~3s before it starts the output
         '-i', 'pipe:3',                    // Read from fd 3
-        '-thread_queue_size', '512',       // Input thread queue size
 
         // Map both inputs to output
         '-map', '0:v',                     // Video from first input
