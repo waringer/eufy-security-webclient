@@ -483,13 +483,14 @@ async function getLatestEvent(deviceSn) {
  * A background lookup: one per device at a time, and none while the station is busy with other requests
  * (a station that does not answer would otherwise collect lookups in its queue and hold up the event list).
  * @param {string} deviceSn - Device serial number
- * @returns {Promise<{data: Buffer, type: Object}|null>} Picture if it is NEW since the last call, else null
+ * @returns {Promise<{data: Buffer, type: Object}|null>} Picture if it is NEW since the last call, else null.
+ *          Rejects if the station is busy: the caller decides whether to try again
  */
 function refreshLatestEventPicture(deviceSn) {
     const running = refreshes.get(deviceSn);
     if (running) return running;
 
-    if (queued.get(stationOf(deviceSn)) > 0) return Promise.resolve(null);
+    if (queued.get(stationOf(deviceSn)) > 0) return Promise.reject(new Error('station busy'));
 
     const refresh = lookUpLatestEventPicture(deviceSn).finally(() => refreshes.delete(deviceSn));
     refreshes.set(deviceSn, refresh);

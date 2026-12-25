@@ -26,7 +26,8 @@ const eufyVersion = getSdkVersion();
 let sdk = null;                             // Loaded SDK module namespace
 let eufyClient = null;                      // EufyMega client instance
 let loggedIn = false;                       // True once login() resolved with status ok
-let loginState = { status: 'idle' };        // Login progress: idle | captcha | 2fa | ok | error
+let loginState = { status: 'connecting' };  // Login progress: unconfigured | connecting | captcha | 2fa | ok | error
+let connectAttempt = 0;                     // Counts connects and closes, a login that was overtaken is dropped
 let wsEvnentHandlersRegistered = false;     // Flag to prevent duplicate handler registration
 let currentStreamingSN = null;              // Serial number of currently streaming device
 let activeStream = null;                    // Live stream consumer of the current device
@@ -126,27 +127,51 @@ function getLoginState() {
 }
 
 /**
+ * Change the login state and tell the web clients
+ * @param {Object} state - status plus captcha image / 2FA method / error message
+ */
+function setLoginState(state) {
+    loginState = state;
+    switch (state.status) {
+        case 'ok': broadcastSystemEvent('login ok'); break;
+        case 'captcha': broadcastSystemEvent('captcha request', { image: state.image }); break;
+        case '2fa': broadcastSystemEvent('verify code request', { method: state.method }); break;
+        case 'error': broadcastSystemEvent('login error', { message: state.message }); break;
+        default: broadcastSystemEvent('login state', { login: getLoginState() }); break;   // unconfigured, connecting
+    }
+}
+
+/**
  * Connect to Eufy Security System
  * Creates the SDK client and starts the login flow. Captcha / 2FA are answered later
  * through setCaptcha() / setVerifyCode() (web UI).
  * @param {Object} eufyConfig - Configuration object with username, password, country, persistentDir
  */
 async function connect(eufyConfig) {
+    // The web UI needs the WebSocket in every state: for the setup, captcha / 2FA requests and login errors
+    registerWebSocketHandlers();
+
+    // Prevent duplicate connections
+    if (eufyClient && isConnected()) {
+        utils.log('✓ Eufy client is already connected.', 'warn');
+        return;
+    }
+
+    const attempt = ++connectAttempt;
+    loggedIn = false;
+
+    if (!eufyConfig.username || !eufyConfig.password) {
+        utils.log('⚠️ No Eufy account configured - enter it in the configuration dialog of the web UI.', 'warn');
+        setLoginState({ status: 'unconfigured' });
+        return;
+    }
+
+    utils.log('Initializing Eufy Security Client...', 'info');
+    setLoginState({ status: 'connecting' });
+
     try {
-        utils.log('Initializing Eufy Security Client...', 'info');
-
-        // Prevent duplicate connections
-        if (eufyClient && isConnected()) {
-            utils.log('✓ Eufy client is already connected.', 'warn');
-            return;
-        }
-
-        // Validate required configuration parameters
-        if (!(eufyConfig.username && eufyConfig.password && eufyConfig.persistentDir && eufyConfig.country)) {
-            throw new Error('Eufy configuration parameters are missing. Please check the settings.');
-        }
-
         sdk = await loadSdk();
+        if (attempt !== connectAttempt) return;
 
         // Event history and event thumbnails come from the station (not part of the SDK API)
         events.init({
@@ -156,26 +181,24 @@ async function connect(eufyConfig) {
             listDeviceSerials: () => Array.from(deviceInfo.keys())
         });
 
-        // WebSocket handlers must exist before login finishes, otherwise the UI
-        // cannot connect to answer captcha / 2FA requests
-        registerWebSocketHandlers();
-
-        loggedIn = false;
-        loginState = { status: 'idle' };
-
-        eufyClient = new sdk.EufyMega({
+        const client = new sdk.EufyMega({
             email: eufyConfig.username,
             password: eufyConfig.password,
-            countryCode: eufyConfig.country,
-            store: new sdk.FileSessionStore(path.join(eufyConfig.persistentDir, 'eufy-session.json')),
+            countryCode: eufyConfig.country || 'DE',
+            store: new sdk.FileSessionStore(path.join(eufyConfig.persistentDir || utils.dataDir, 'eufy-session.json')),
             logger: utils.createSdkLogger(trackP2pPath),   // filtered by SDK_LOG_LEVEL
         });
-        registerClientEvents(eufyClient);
+        eufyClient = client;
+        registerClientEvents(client);
 
-        await handleLoginResult(await eufyClient.login());
+        await handleLoginResult(client, await client.login());
     } catch (error) {
-        loginState = { status: 'error', message: error.message };
+        if (attempt !== connectAttempt) {
+            utils.log(`Replaced Eufy login ended: ${error.message}`, 'debug');
+            return;
+        }
         utils.log('❌ Error during initialization: ' + error.message, 'error');
+        setLoginState({ status: 'error', message: error.message });
     }
 }
 
@@ -201,20 +224,21 @@ function registerClientEvents(client) {
     client.on('p2pClose', (stationSn, reason) => setP2pPath(stationSn, 'closed', reason || ''));
 
     client.on('sessionExpired', (error) => {
+        if (client !== eufyClient) return;   // replaced by a new login
         utils.log('❌ Eufy session expired: ' + (error && error.message ? error.message : error), 'error');
         loggedIn = false;
-        loginState = { status: 'error', message: 'Session expired' };
         stations.clear();
         devices.clear();
-        broadcastSystemEvent('login error', { message: loginState.message });
+        setLoginState({ status: 'error', message: 'Session expired' });
     });
 
     // Device discovery after the initial listing
     client.on('deviceAdded', (info) => {
-        client.getDevice(info.sn).then(device => addDevice(device, info)).catch((error) =>
+        client.getDevice(info.sn).then(device => { if (client === eufyClient) addDevice(device, info); }).catch((error) =>
             utils.log(`❌ Failed to load new device ${info.sn}: ${error.message}`, 'error'));
     });
     client.on('deviceRemoved', (info) => {
+        if (client !== eufyClient) return;
         devices.delete(info.sn);
         utils.log(`⚠️ Device removed: ${info.name} (${info.sn})`, 'warn');
     });
@@ -271,29 +295,54 @@ function getP2pPaths() {
 
 /**
  * Drive the login state machine
+ * @param {EufyMega} client - SDK client the result belongs to
  * @param {Object} result - LoginResult returned by login() / solveCaptcha() / submitVerifyCode()
  */
-async function handleLoginResult(result) {
+async function handleLoginResult(client, result) {
+    if (client !== eufyClient) return dropClient(client);
+
     switch (result.status) {
         case sdk.LoginStatus.Ok:
             utils.log('✓ Successfully connected to Eufy!', 'info');
-            await loadDevices();
+            // Closes the captcha / 2FA dialog while the devices are loading
+            if (loginState.status !== 'connecting') setLoginState({ status: 'connecting' });
+            try {
+                await loadDevices(client);
+            } catch (error) {
+                if (client !== eufyClient) return dropClient(client);
+                utils.log(`❌ Failed to load the devices: ${error.message}`, 'error');
+                setLoginState({ status: 'error', message: error.message });
+                return;
+            }
+            if (client !== eufyClient) return dropClient(client);
+            if (loginState.status !== 'connecting') return;   // the session expired meanwhile
             loggedIn = true;
-            loginState = { status: 'ok' };
-            broadcastSystemEvent('login ok');
+            setLoginState({ status: 'ok' });
             break;
         case sdk.LoginStatus.Captcha:
-            loginState = { status: 'captcha', image: result.image };
             utils.log('🔐 Eufy requires a captcha - waiting for user input in the web UI.', 'warn');
-            broadcastSystemEvent('captcha request', { image: result.image });
+            setLoginState({ status: 'captcha', image: result.image });
             break;
         case sdk.LoginStatus.TwoFactor:
-            loginState = { status: '2fa', method: result.method };
             utils.log(`🔐 Eufy requires a 2FA code (${result.method}) - waiting for user input in the web UI.`, 'warn');
-            broadcastSystemEvent('verify code request', { method: result.method });
+            setLoginState({ status: '2fa', method: result.method });
             break;
         default:
             throw new Error(`Unexpected login status: ${JSON.stringify(result)}`);
+    }
+}
+
+/**
+ * End a client whose login finished after it was replaced: the SDK starts its realtime connections
+ * after every successful login, also after a disconnect()
+ * @param {EufyMega} client - Replaced SDK client
+ */
+async function dropClient(client) {
+    utils.log('Dropping a replaced Eufy login.', 'debug');
+    try {
+        await client.disconnect();
+    } catch (error) {
+        utils.log(`❌ Closing a replaced Eufy login failed: ${error.message}`, 'warn');
     }
 }
 
@@ -303,7 +352,8 @@ async function handleLoginResult(result) {
  */
 async function setCaptcha(answer) {
     if (!eufyClient || loginState.status !== 'captcha') throw new Error('No captcha requested');
-    await handleLoginResult(await eufyClient.solveCaptcha(answer));
+    const client = eufyClient;
+    await handleLoginResult(client, await client.solveCaptcha(answer));
 }
 
 /**
@@ -312,18 +362,22 @@ async function setCaptcha(answer) {
  */
 async function setVerifyCode(code) {
     if (!eufyClient || loginState.status !== '2fa') throw new Error('No verification code requested');
-    await handleLoginResult(await eufyClient.submitVerifyCode(code));
+    const client = eufyClient;
+    await handleLoginResult(client, await client.submitVerifyCode(code));
 }
 
 /**
  * Load all devices of the account after a successful login
+ * @param {EufyMega} client - Logged in SDK client; stops when it is replaced
  */
-async function loadDevices() {
+async function loadDevices(client) {
     stations.clear();
     devices.clear();
-    for (const info of await eufyClient.getDevices()) {
+    for (const info of await client.getDevices()) {
         try {
-            addDevice(await eufyClient.getDevice(info.sn), info);
+            const device = await client.getDevice(info.sn);
+            if (client !== eufyClient) return;
+            addDevice(device, info);
         } catch (error) {
             utils.log(`❌ Failed to load device ${info.sn}: ${error.message}`, 'error');
         }
@@ -519,15 +573,33 @@ function broadcastPicture(sn, picture) {
     return true;
 }
 
+const pictureLookups = new Set();   // devices whose event picture is being looked up in the background
+
 /**
  * Look up the newest event picture on the station in the background and send it if it is newer than
- * the one the UI got with the properties.
+ * the one the UI got with the properties. Tries again if the station is busy or refuses: right after the
+ * login all clients ask at once, and nobody else would ask for the picture later.
  * @param {string} sn - Device serial number
  */
-function refreshEventPictureInBackground(sn) {
-    events.refreshLatestEventPicture(sn)
-        .then(picture => { if (picture) broadcastPicture(sn, picture); })
-        .catch(error => utils.log(`No station event picture for ${sn}: ${error.message}`, 'debug'));
+async function refreshEventPictureInBackground(sn) {
+    if (pictureLookups.has(sn)) return;   // its picture is sent to all clients
+    pictureLookups.add(sn);
+    try {
+        for (const delay of [0, 1000, 2000, 4000, 8000, 15000, 30000]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            if (!isConnected()) return;
+            try {
+                const picture = await events.refreshLatestEventPicture(sn);
+                if (picture) broadcastPicture(sn, picture);
+                return;
+            } catch (error) {
+                utils.log(`No station event picture for ${sn}: ${error.message}`, 'debug');
+                if (error.code === 'ETIMEDOUT') return;   // the station does not answer, do not fill its queue
+            }
+        }
+    } finally {
+        pictureLookups.delete(sn);
+    }
 }
 
 /**
@@ -789,6 +861,22 @@ async function stopStreamForDevice(serialNumber) {
 }
 
 /**
+ * Answer to a command that needs the Eufy connection while there is none
+ * @param {Object} message - Command message
+ * @param {Object} [extra] - Further fields of the result
+ * @returns {Object} Failed result message
+ */
+function notConnected(message, extra = {}) {
+    return {
+        type: 'result',
+        messageId: message.command,
+        success: false,
+        errorCode: 'Not connected to Eufy',
+        result: { serialNumber: message.serialNumber, ...extra }
+    };
+}
+
+/**
  * Register WebSocket Handlers
  * Registers all WebSocket API command handlers for client communication
  * Prevents duplicate registration
@@ -802,9 +890,11 @@ function registerWebSocketHandlers() {
     /**
      * start_listening Command
      * Returns current system state with stations, devices and login state.
-     * Stays successful while login is pending so the UI can show the captcha / 2FA dialog.
+     * Successful in every login state, the UI shows what is missing. The devices are listed after the
+     * login only: before that the list is incomplete.
      */
-    wsApi.registerMessageHandler('start_listening', (message, ws) => {
+    wsApi.registerMessageHandler('start_listening', () => {
+        const ready = loginState.status === 'ok';
         return {
             type: 'result',
             messageId: 'start_listening',
@@ -815,12 +905,26 @@ function registerWebSocketHandlers() {
                         version: eufyVersion,
                     },
                     login: getLoginState(),
-                    stations: Array.from(stations),
-                    devices: getSortedDeviceSerials(),
-                    deviceNames: getDeviceNames()
+                    stations: ready ? Array.from(stations) : [],
+                    devices: ready ? getSortedDeviceSerials() : [],
+                    deviceNames: ready ? getDeviceNames() : {}
                 }
             }
         };
+    });
+
+    /**
+     * driver.connect Command
+     * Starts the login over with the saved configuration: after an error, or to get a new captcha / 2FA code.
+     * Ignored in every other state, so several clients cannot start several logins.
+     */
+    wsApi.registerMessageHandler('driver.connect', () => {
+        if (['error', 'captcha', '2fa'].includes(loginState.status)) {
+            utils.log('🔄 New Eufy login requested', 'info');
+            close().catch(error => utils.log(`❌ Closing the Eufy connection failed: ${error.message}`, 'warn'));
+            connect(utils.loadConfig().EUFY_CONFIG);
+        }
+        return { type: 'result', messageId: 'driver.connect', success: true, result: { login: getLoginState() } };
     });
 
     /**
@@ -879,6 +983,8 @@ function registerWebSocketHandlers() {
      * Storage report of the HomeBase 3 a device belongs to (values of the 'HomeBase Storage' property group)
      */
     wsApi.registerMessageHandler('station.get_storage', async (message) => {
+        if (!isConnected()) return notConnected(message);
+
         const serialNumber = message.serialNumber;
         try {
             const properties = buildStorageProperties(await events.getStorage(serialNumber));
@@ -904,8 +1010,8 @@ function registerWebSocketHandlers() {
      * Returns all properties for a specific device
      * Includes special handling for picture property to provide latest snapshot
      */
-    wsApi.registerMessageHandler('device.get_properties', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.get_properties', async (message) => {
+        if (!isConnected()) return notConnected(message);
 
         const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
         // Plain values under SDK names plus the SDK's description of them (labels, units, enum texts)
@@ -940,8 +1046,8 @@ function registerWebSocketHandlers() {
      * Events of one day (default today) from the station's history, newest first
      * message: { serialNumber, date: 'YYYYMMDD' }
      */
-    wsApi.registerMessageHandler('device.get_events', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.get_events', async (message) => {
+        if (!isConnected()) return notConnected(message, { date: message.date || null, events: [] });
 
         try {
             const date = message.date ? String(message.date) : undefined;
@@ -968,8 +1074,8 @@ function registerWebSocketHandlers() {
      * device.get_commands Command
      * Derives the command names the UI looks for from the device capabilities
      */
-    wsApi.registerMessageHandler('device.get_commands', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.get_commands', async (message) => {
+        if (!isConnected()) return notConnected(message);
 
         const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
         const commands = [];
@@ -999,8 +1105,8 @@ function registerWebSocketHandlers() {
      * device.preset_position Command
      * Moves PTZ camera to a stored preset position
      */
-    wsApi.registerMessageHandler('device.preset_position', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.preset_position', async (message) => {
+        if (!isConnected()) return notConnected(message);
 
         try {
             const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
@@ -1034,8 +1140,8 @@ function registerWebSocketHandlers() {
      * device.calibrate Command
      * Calibrates the pan and tilt motors of a PTZ camera
      */
-    wsApi.registerMessageHandler('device.calibrate', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.calibrate', async (message) => {
+        if (!isConnected()) return notConnected(message);
 
         try {
             const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
@@ -1053,8 +1159,8 @@ function registerWebSocketHandlers() {
      * device.pan_and_tilt Command
      * Controls PTZ camera movement in specified direction
      */
-    wsApi.registerMessageHandler('device.pan_and_tilt', async (message, ws) => {
-        if (!isConnected()) { ws.close(); }
+    wsApi.registerMessageHandler('device.pan_and_tilt', async (message) => {
+        if (!isConnected()) return notConnected(message);
 
         try {
             const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
@@ -1196,12 +1302,13 @@ function isConnected() {
  * @returns {Promise} Promise that resolves when connection is closed
  */
 async function close() {
+    connectAttempt++;   // drops a login that is still running
     if (eufyClient) {
         utils.log('Closing connection to Eufy...', 'info');
         stopActiveStream();
         currentStreamingSN = null;
         loggedIn = false;
-        loginState = { status: 'idle' };
+        loginState = { status: 'connecting' };   // not sent: connect() or the end of the process follows
         stations.clear();
         devices.clear();
         const client = eufyClient;

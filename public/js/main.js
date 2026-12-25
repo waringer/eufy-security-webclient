@@ -99,39 +99,15 @@ function restPostConfig(newConfig) {
 
 /**
  * Application Initialization
- * Bootstraps the client application on DOM ready
- * 
- * Workflow:
- * 1. Check server health and connectivity
- * 2. Initialize WebSocket URL from server origin
- * 3. Bootstrap UI components
- * 4. Load configuration
- * 5. Establish WebSocket connection
+ * Bootstraps the client application on DOM ready: UI, configuration and WebSocket connection.
+ * The connection does not depend on the configuration, it is retried if the server is not reachable.
  */
 document.addEventListener('DOMContentLoaded', function () {
-    fetch(restUrl('/health'))
-        .then(response => response.json())
-        .then(data => {
-            console.log('eufywsUrl from /health:', data.eufyConnected);
-            
-            // Build WebSocket URL from current origin
-            eufywsUrl = document.location.origin.replace(/^http/, 'ws') + '/api';
-            transcodeServerUrl = document.location.origin;
-            presetButtons = 4;
-            
-            // Initialize UI and establish connection
-            uiInit();
-            restGetConfig();
-            wsToggleConnection();
-        })
-        .catch(err => {
-            console.log('Error fetching /health:', err);
-            console.log('Falling back to default URLs.');
-            
-            // Fallback to localhost for development
-            eufywsUrl = 'ws://localhost:3001/api';
-            transcodeServerUrl = 'http://localhost:3001';
-            presetButtons = 4;
-            uiInit();
-        });
+    eufywsUrl = document.location.origin.replace(/^http/, 'ws') + '/api';
+    transcodeServerUrl = document.location.origin;
+    presetButtons = 4;
+
+    uiInit();
+    restGetConfig();
+    wsConnect();
 });

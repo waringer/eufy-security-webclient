@@ -132,6 +132,30 @@ h1 img {
     background: var(--bg-primary);
 }
 
+/* Why there are no devices: no account, login running or failed */
+#login-notice {
+    padding: 0.75rem 1.5rem;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-dark);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: center;
+}
+
+#login-notice.error {
+    background: var(--bg-error);
+}
+
+#login-notice[hidden],
+#login-notice-btn[hidden] {
+    display: none;
+}
+
+#login-notice-text {
+    overflow-wrap: anywhere;
+}
+
 /* ========== Device Selection & Presets ========== */
 #device-select-container {
     padding: 1rem;
@@ -1338,6 +1362,10 @@ span.false {
     min-width: 11rem;
 }
 
+#login-modal .modal-footer {
+    flex-wrap: wrap;
+}
+
 #login-captcha {
     max-width: 100%;
     margin-bottom: 1em;
@@ -1629,6 +1657,7 @@ span.false {
         grid-template-rows: auto auto auto auto 1fr;
     }
 
+    #login-notice,
     #device-select-container,
     #device-toolbar,
     #device-info,
@@ -1636,6 +1665,8 @@ span.false {
         grid-column: 1 / -1;
     }
 
+    /* Never visible together */
+    #login-notice,
     #device-select-container {
         grid-row: 1;
     }

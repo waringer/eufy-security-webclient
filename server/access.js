@@ -10,6 +10,7 @@
  */
 
 const crypto = require('crypto');
+const { ipKeyGenerator } = require('express-rate-limit');
 const utils = require('./utils');
 
 const AUTH_USER = process.env.AUTH_USER || '';
@@ -21,11 +22,12 @@ const authEnabled = !!(AUTH_USER && AUTH_PASSWORD);
 const COOKIE_NAME = 'eufy-webclient-session';
 const sessionToken = crypto.randomBytes(32).toString('hex');
 
-// Wrong passwords per client address, to slow down guessing
+// Wrong passwords per client, to slow down guessing. An IPv6 client can use any address of its network,
+// so these are counted per /56 subnet (default of ipKeyGenerator, as for the recording limit in rest.js)
 const MAX_FAILURES = 20;
 const FAILURE_WINDOW_MS = 60 * 1000;
 const MAX_TRACKED_CLIENTS = 10000;
-const failures = new Map();             // client address -> { count, until }
+const failures = new Map();             // IPv4 address or IPv6 subnet -> { count, until }
 
 const allowedOrigins = parseOrigins(process.env.ALLOWED_ORIGINS);
 
@@ -90,7 +92,7 @@ function authenticate(req) {
     const credentials = parseBasic(req.headers.authorization);
     if (!credentials) return { ok: false, status: 401 };
 
-    const client = req.socket.remoteAddress;
+    const client = ipKeyGenerator(req.socket.remoteAddress);
     const failed = failures.get(client);
     if (failed && failed.until <= Date.now()) failures.delete(client);
     else if (failed && failed.count >= MAX_FAILURES) return { ok: false, status: 429 };

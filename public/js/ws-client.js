@@ -20,6 +20,14 @@ let pathToDeviceSnMap = [];         // Cache for image path to device SN mapping
 let pendingImageRequest = null;     // Queued image request awaiting database query
 let userDisconnectedWs = false;     // Flag to prevent auto-reconnect after manual disconnect
 let isAutoReconnecting = false;     // Flag indicating if auto-reconnect is in progress
+let wsOpened = false;               // True once the current connection was established
+let wsFailures = 0;                 // Reconnect waits since the last working connection
+let wsCheckedRetry = false;         // The server answered the check, but refused the connection right after it
+let wsReconnectTimer = null;        // Countdown to the next attempt
+let wsReconnectRun = 0;             // Counts attempts, the answer to an overtaken server check is dropped
+
+const WS_RECONNECT_MIN_S = 5;       // First wait, doubled with every failure
+const WS_RECONNECT_MAX_S = 60;
 
 // ============================================================================
 // General WebSocket Functions
@@ -27,55 +35,30 @@ let isAutoReconnecting = false;     // Flag indicating if auto-reconnect is in p
 
 /**
  * Toggle WebSocket Connection
- * Connects if disconnected, disconnects if connected
+ * Connects if disconnected, disconnects if connected, cancels a running auto-reconnect
  */
 function wsToggleConnection() {
-    if (!eufyws) {
-        debugConsoleLog('WebSocket is not connected, attempting to connect...');
-        wsConnect(eufywsUrl);
-        uiUpdateConnectButtonState();
+    if (isAutoReconnecting || (eufyws && eufyws.readyState === WebSocket.OPEN)) {
+        debugConsoleLog('Disconnecting WebSocket as per user request...');
+        wsDisconnect();
+    } else if (!eufyws) {
+        debugConsoleLog('Connecting WebSocket as per user request...');
+        wsFailures = 0;
+        wsConnect();
     } else {
-        if (isAutoReconnecting) {
-            // Cancel auto-reconnect attempt
-            userDisconnectedWs = true;
-            isAutoReconnecting = false;
-            debugConsoleLog('Auto-reconnect attempt cancelled by user.');
-            uiUpdateConnectButtonState();
-        } else {
-            switch (eufyws.readyState) {
-                case WebSocket.CONNECTING:
-                    debugConsoleLog('WebSocket is connecting, please wait...');
-                    uiUpdateConnectButtonState();
-                    break;
-                case WebSocket.OPEN:
-                    debugConsoleLog('Disconnecting WebSocket as per user request...');
-                    wsDisconnect();
-                    uiUpdateConnectButtonState();
-                    break;
-                case WebSocket.CLOSING:
-                    debugConsoleLog('WebSocket is closing, please wait...');
-                    uiUpdateConnectButtonState();
-                    break;
-                case WebSocket.CLOSED:
-                    debugConsoleLog('WebSocket is closed, reconnecting as per user request...');
-                    wsConnect(eufywsUrl);
-                    uiUpdateConnectButtonState();
-                    break;
-                default:
-                    break;
-            }
-        }
+        debugConsoleLog('WebSocket is connecting or closing, please wait...');
     }
 }
 
 /**
  * Establish WebSocket Connection
  * Creates new WebSocket instance and attaches event handlers
- * @param {string} url - WebSocket server URL
- * @param {boolean} isUserInitiated - True if user triggered, false for auto-reconnect
  */
-function wsConnect(url, isUserInitiated = true) {
-    eufyws = new WebSocket(url);
+function wsConnect() {
+    wsStopReconnect();
+    userDisconnectedWs = false;
+    wsOpened = false;
+    eufyws = new WebSocket(eufywsUrl);
 
     // Attach WebSocket lifecycle handlers
     eufyws.onopen = wsConnected;
@@ -83,21 +66,92 @@ function wsConnect(url, isUserInitiated = true) {
     eufyws.onclose = wsDisconnected;
     eufyws.onerror = wsError;
 
-    // Track manual disconnects to prevent unwanted auto-reconnect
-    if (isUserInitiated) userDisconnectedWs = false;
     uiUpdateStatus('Connecting...', 'orange');
+    uiUpdateConnectButtonState();
 }
 
 /**
  * Disconnect WebSocket
- * Closes connection and stops any active video streams
+ * Closes the connection or cancels the auto-reconnect, and stops any active video stream
  */
 function wsDisconnect() {
-    if (eufyws) {
-        userDisconnectedWs = true;  // Prevent auto-reconnect
-        isAutoReconnecting = false;
-        eufyws.close();
-        videoStopStream();          // Stop livestream if active
+    userDisconnectedWs = true;  // Prevent auto-reconnect
+    isAutoReconnecting = false;
+    wsStopReconnect();
+    if (eufyws) eufyws.close();
+    else uiUpdateStatus('Not connected', 'red');
+    videoStopStream();          // Stop livestream if active
+    uiUpdateConnectButtonState();
+}
+
+/**
+ * Drop the countdown and a running server check
+ */
+function wsStopReconnect() {
+    wsReconnectRun++;
+    clearInterval(wsReconnectTimer);
+    wsReconnectTimer = null;
+}
+
+/**
+ * Connect again after a wait, with a countdown in the status bar
+ * @param {string} reason - Why there is no connection
+ * @param {number} [seconds] - Wait, by default 5 s, doubled with every failure up to 60 s
+ */
+function wsScheduleReconnect(reason, seconds) {
+    wsStopReconnect();
+    let countdown = seconds || Math.min(WS_RECONNECT_MIN_S * 2 ** wsFailures, WS_RECONNECT_MAX_S);
+    wsFailures++;
+
+    const show = () => uiUpdateStatus(`${reason} - reconnecting in ${countdown} seconds...`, 'orange');
+    show();
+    wsReconnectTimer = setInterval(() => {
+        countdown--;
+        if (countdown > 0) show();
+        else wsConnect();
+    }, 1000);
+}
+
+/**
+ * The connection was not established. Browsers do not tell why, so ask the server over HTTP and decide
+ * whether another attempt makes sense. With a login the request also renews the session cookie, which a
+ * restart of the server makes invalid.
+ */
+async function wsCheckServer() {
+    wsStopReconnect();
+    const run = wsReconnectRun;
+    uiUpdateStatus('Connecting...', 'orange');
+
+    let status = 0;
+    try {
+        status = (await fetch(restUrl('/config'), { cache: 'no-store' })).status;
+    } catch (err) {
+        debugConsoleLog('Server check failed:', err);
+    }
+    if (run !== wsReconnectRun) return;   // the user connected or cancelled meanwhile
+
+    if (status === 200 && !wsCheckedRetry) {
+        wsCheckedRetry = true;
+        return wsConnect();
+    }
+    if (status !== 200) wsCheckedRetry = false;
+
+    switch (status) {
+        case 200:
+            uiDebugLog('The server answers, but the WebSocket connection is refused. Behind a reverse proxy: forward WebSockets and the Host header, or set ALLOWED_ORIGINS.');
+            wsScheduleReconnect('WebSocket refused (check reverse proxy / ALLOWED_ORIGINS)');
+            break;
+        case 401:   // Trying again would only be refused again
+            isAutoReconnecting = false;
+            uiUpdateStatus('Login required - click \u23FB to try again', 'red');
+            uiUpdateConnectButtonState();
+            break;
+        case 429:
+            wsScheduleReconnect('Too many failed logins', WS_RECONNECT_MAX_S);
+            break;
+        default:
+            wsScheduleReconnect(status ? `Server error (HTTP ${status})` : 'Server not reachable');
+            break;
     }
 }
 
@@ -117,7 +171,9 @@ function wsSend(data) {
  * Called when connection is successfully established
  */
 function wsConnected() {
+    wsOpened = true;
     isAutoReconnecting = false;
+    if (!transcodeConfig && wsFailures > 0) restGetConfig();   // the server was not reachable when the page was loaded
     uiUpdateStatus('Connected', 'orange');
     uiReset();
     uiDebugOnConnect();   // re-subscribe to the server log if the debug tab is open
@@ -128,49 +184,26 @@ function wsConnected() {
  * Implements auto-reconnect logic for unintended disconnects
  */
 function wsDisconnected() {
-    uiUpdateStatus('Not connected', 'red');
     eufyws = null;
     stationSn = null;
     isAutoReconnecting = !userDisconnectedWs;
+    loginUpdate(null);    // an answer to a captcha / 2FA request could not be sent
     uiReset();
     if (typeof uiEventsOnDisconnect === 'function') uiEventsOnDisconnect();
 
-    // Auto-reconnect after 5 seconds (unless user manually disconnected)
-    if (!userDisconnectedWs) {
-        // Show countdown for reconnecting
-        let countdown = 5;
-        uiUpdateStatus(`Reconnecting in ${countdown} seconds...`, 'orange');
-        const interval = setInterval(() => {
-            countdown--;
-            if (countdown > 0) {
-                uiUpdateStatus(`Reconnecting in ${countdown} seconds...`, 'orange');
-            } else {
-                clearInterval(interval);
-            }
-        }, 1000);
-
-        setTimeout(() => {
-            if (!eufyws) {
-                debugConsoleLog('Attempting to reconnect WebSocket...');
-                wsConnect(eufywsUrl, false);  // Auto-reconnect flag
-            } else {
-                debugConsoleLog('WebSocket already connected, skipping auto-reconnect.');
-            }
-        }, 5000);
-    }
+    if (userDisconnectedWs) uiUpdateStatus('Not connected', 'red');
+    else if (wsOpened) wsScheduleReconnect('Connection lost');
+    else wsCheckServer();
 }
 
 /**
  * WebSocket Error Handler
- * Handles connection errors and updates UI
+ * The browser gives no details; the close event that always follows decides what to do
  * @param {Event} err - Error event from WebSocket
  */
 function wsError(err) {
-    uiUpdateStatus('Connection error', 'red');
-    uiDebugLog('WebSocket error: ' + (err && err.message ? err.message : JSON.stringify(err)));
+    uiDebugLog('WebSocket connection error');
     debugConsoleLog('WebSocket error:', err);
-    uiUpdateStatus('Connection error', 'red');
-    uiReset();
 }
 
 /**
@@ -221,6 +254,8 @@ function wsMessage(event) {
  * @param {Object} data - Version message with client/server versions
  */
 function eufyParseVersionMessage(data) {
+    wsFailures = 0;             // the connection works
+    wsCheckedRetry = false;
     uiUpdateEufyWSVersion(data.clientVersion, data.serverVersion, 0, 0);
     eufyStartListening();  // Begin receiving device events
 }
@@ -234,11 +269,11 @@ function eufyParseResultMessage(message) {
     switch (message.messageId) {
         case 'start_listening':  // Initial connection established
             if (message.success && message.result && message.result.state) {
-                uiUpdateStatus('Listening started', 'darkseagreen');
                 uiDebugLog('Listening started successfully.');
 
-                // Show captcha / 2FA dialog if login is still pending on the server
-                loginShowDialog(message.result.state.login);
+                // The devices follow with the event 'login ok' if the login is not finished on the server
+                loginUpdate(message.result.state.login);
+                if (message.result.state.login?.status !== 'ok') break;
 
                 // Extract station SN (assumes single station setup)
                 const stations = message.result.state.stations;
@@ -262,13 +297,20 @@ function eufyParseResultMessage(message) {
         case 'driver.set_captcha':      // Captcha / 2FA answers
         case 'driver.set_verify_code':
             if (message.success) {
-                loginShowDialog(message.result && message.result.login);
+                loginUpdate(message.result && message.result.login);
             } else {
                 document.getElementById('login-error').textContent = message.errorCode || 'Unknown error';
             }
             break;
 
+        case 'driver.connect':  // New login after an error, its progress is sent as events
+            break;
+
         case 'device.get_properties':  // Device property response
+            if (!message.result || !message.result.properties) {
+                uiDebugLog(`Properties not available: ${message.errorCode || message.error}`);
+                break;
+            }
             if (message.result && message.result.properties &&
                 message.result.serialNumber === uiGetDeviceSn()) {
                 const props = message.result.properties;
@@ -461,20 +503,24 @@ function eufyParseEventMessage(message) {
             break;
 
         case 'captcha request':     // Eufy login needs a captcha answer
-            loginShowDialog({ status: 'captcha', image: message.event.image });
+            loginUpdate({ status: 'captcha', image: message.event.image });
             break;
 
         case 'verify code request': // Eufy login needs a 2FA code
-            loginShowDialog({ status: '2fa', method: message.event.method });
+            loginUpdate({ status: '2fa', method: message.event.method });
             break;
 
         case 'login ok':            // Login finished - reload devices
-            loginShowDialog({ status: 'ok' });
+            loginUpdate({ status: 'ok' });
             eufyStartListening();
             break;
 
         case 'login error':
-            uiUpdateStatus('Eufy login error: ' + (message.event.message || ''), 'red');
+            loginUpdate({ status: 'error', message: message.event.message });
+            break;
+
+        case 'login state':         // No account configured or login running
+            loginUpdate(message.event.login);
             break;
 
         case 'livestream start failed':  // Live stream did not start (reason from the SDK)
@@ -729,10 +775,62 @@ function eufyPanAndTilt(deviceSn, panDirection) {
 // }
 
 // ============================================================================
-// Eufy Login Dialog (captcha / 2FA)
+// Eufy Login (state, captcha / 2FA dialog)
 // ============================================================================
 
 let loginDialogStatus = null;   // 'captcha' | '2fa' | null
+let loginSetupShown = false;    // The configuration dialog opens by itself only once per page
+
+/**
+ * Show the state of the Eufy login: status bar, notice above the content, captcha / 2FA dialog.
+ * Without a login the server knows no devices, so the shown one is removed.
+ * @param {Object|null} login - Login state { status, image?, method?, message? }, null = no connection to the server
+ */
+function loginUpdate(login) {
+    const status = login && login.status;
+
+    loginShowDialog(login);
+    uiShowLoginNotice(login);
+    if (!status) return;
+
+    if (status === 'ok') {
+        uiUpdateStatus('Listening started', 'darkseagreen');
+        return;
+    }
+
+    if (isStreaming || reconnectTimeout) videoStopStream();
+    stationSn = null;
+    uiUpdateStationSn(null);
+    uiClearDevice();
+    uiMakeDeviceList([]);
+    uiEventsOnDisconnect();
+
+    switch (status) {
+        case 'unconfigured':
+            uiUpdateStatus('No Eufy account configured', 'orange');
+            if (!loginSetupShown && !document.querySelector('dialog[open]')) {
+                loginSetupShown = true;
+                restGetConfig(uiConfigOpen);
+            }
+            break;
+        case 'error':
+            uiUpdateStatus('Eufy login error', 'red');
+            break;
+        case 'connecting':
+            uiUpdateStatus('Connecting to Eufy...', 'orange');
+            break;
+        default:
+            uiUpdateStatus('Eufy login needs your input', 'orange');
+            break;
+    }
+}
+
+/**
+ * Ask the server to start the Eufy login over (after an error, or for a new captcha / 2FA code)
+ */
+function eufyRetryLogin() {
+    wsSend(JSON.stringify({ messageId: 'driver.connect', command: 'driver.connect' }));
+}
 
 /**
  * Show or hide the login dialog depending on the server's login state
@@ -764,6 +862,8 @@ function loginShowDialog(login) {
         image.style.display = 'none';
     }
 
+    document.getElementById('login-restart-btn').textContent = status === 'captcha' ? 'New captcha' : 'Send new code';
+
     loginDialogStatus = status;
     if (!modal.open) modal.showModal();
     input.focus();
@@ -786,12 +886,14 @@ function loginSubmit() {
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('login-submit-btn').addEventListener('click', loginSubmit);
 
-    // The dialog stays until the login is answered. The browser closes it on a repeated Escape even if
-    // 'cancel' is prevented, so the key itself is caught as well
+    document.getElementById('login-restart-btn').addEventListener('click', eufyRetryLogin);
+
+    // The login can be answered later: the notice above the content opens the dialog again
     const modal = document.getElementById('login-modal');
-    modal.addEventListener('cancel', (e) => e.preventDefault());
-    modal.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') e.preventDefault();
+    document.getElementById('login-close-btn').addEventListener('click', () => modal.close());
+    document.getElementById('login-account-btn').addEventListener('click', () => {
+        modal.close();
+        restGetConfig(uiConfigOpen);
     });
     document.getElementById('login-input').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') loginSubmit();

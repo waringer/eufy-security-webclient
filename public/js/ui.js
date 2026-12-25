@@ -242,17 +242,49 @@ function uiInitNotifiactions() {
 function uiReset() {
     document.getElementById('ws-version').textContent = '';
     document.getElementById('station-sn').textContent = '';
+    uiClearDevice();
+    uiUpdateConnectButtonState();
+    uiShowConfigButton(!!transcodeConfig);
+}
+
+/**
+ * Clear Device
+ * Removes everything that belongs to the selected device
+ */
+function uiClearDevice() {
     document.getElementById('station-version').textContent = '';
     document.getElementById('device-info').replaceChildren();
     document.getElementById('device-picture').replaceChildren();
     document.getElementById('device-select-container').style.display = "none"
     document.getElementById('device-update-btn').style.display = "none"
     document.getElementById('device-video-btn').hidden = true;
-    uiUpdateConnectButtonState();
     uiUpdateDeviceToolBar(false);
     uiChangePositionPresetError(null);
-    uiShowConfigButton(!!transcodeConfig);
     lastDeviceInfo = null;
+}
+
+/**
+ * Show Login Notice
+ * Tells above the content why there are no devices, with a button for the next step
+ * @param {Object|null} login - Login state { status, message? }; other states than the ones below hide the notice
+ */
+function uiShowLoginNotice(login) {
+    const notices = {
+        unconfigured: { text: 'No Eufy account is configured yet.', button: 'Open configuration', action: () => restGetConfig(uiConfigOpen) },
+        connecting: { text: 'Connecting to Eufy...' },
+        captcha: { text: 'Eufy requires a captcha.', button: 'Enter captcha', action: () => loginShowDialog(login) },
+        '2fa': { text: 'Eufy requires a verification code.', button: 'Enter code', action: () => loginShowDialog(login) },
+        error: { text: `Eufy login failed: ${(login && login.message) || 'unknown error'}`, button: 'Retry login', action: eufyRetryLogin }
+    };
+    const notice = login && notices[login.status];
+    const button = document.getElementById('login-notice-btn');
+
+    document.getElementById('login-notice').hidden = !notice;
+    document.getElementById('login-notice').classList.toggle('error', !!login && login.status === 'error');
+    document.getElementById('login-notice-text').textContent = notice ? notice.text : '';
+    button.hidden = !notice || !notice.button;
+    button.textContent = (notice && notice.button) || '';
+    button.onclick = (notice && notice.action) || null;
 }
 
 /**

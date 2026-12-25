@@ -72,13 +72,6 @@ function initWebSocketServer(httpServer, port) {
         // Register new client
         wsClients.add(ws);
 
-        // Ensure handlers are registered before accepting connections
-        if (messageHandlers.size === 0) {
-            utils.log('⚠️ No WebSocket message handlers registered! Closing connection.', 'warn');
-            ws.close();
-            return;
-        }
-
         // Send version information as welcome message
         wsSendToClient(ws, {
             type: 'version',

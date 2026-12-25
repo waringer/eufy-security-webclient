@@ -87,7 +87,7 @@ The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions 
 |-----|---------|
 | `latest` | Newest release |
 | `X.Y` (e.g. `0.8`) | Newest release of this version line |
-| `X.Y.Z` (e.g. `0.8.1`) | Exactly this release |
+| `X.Y.Z` (e.g. `0.8.2`) | Exactly this release |
 
 The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
 
@@ -121,7 +121,7 @@ Or without Compose: `docker build -t eufy-security-webclient .`
 #### Data and First Start
 The `-v ./data:/app/data` volume mount ensures configuration and Eufy authentication data persist across container restarts.
 
-**First-time setup**: Create `data/config.json` to add your Eufy credentials before starting the server or set Environment Variables and change Eufy settings using the web UI.
+**First-time setup**: Start the server and open the web UI. Without a Eufy account the configuration dialog opens by itself; enter the credentials there, a captcha or 2FA request of Eufy follows as a dialog. Alternatively create `data/config.json` before starting the server.
 
 Set up a login as well, see [Security](#security).
 
@@ -319,6 +319,8 @@ The server provides a JSON-based WebSocket API at `ws://localhost:3001/api` for:
 - Event history of a device (`device.get_events`)
 - Storage report of a HomeBase 3 (`station.get_storage`)
 - Calibration of the pan and tilt motors (`device.calibrate`)
+- State of the Eufy login: part of the `start_listening` result (`unconfigured`, `connecting`, `captcha`, `2fa`, `ok`, `error`), changes are sent as events (`login state`, `captcha request`, `verify code request`, `login ok`, `login error`). The devices are listed once it is `ok`; until then device commands fail with `Not connected to Eufy`
+- Start the Eufy login over after an error or for a new captcha / 2FA code (`driver.connect`)
 - P2P connection of each station, direct or via relay (`driver.get_p2p_status`, changes are sent as `p2p path` event)
 - Server log (`log.subscribe` sends the buffered entries and then every new one, `log.unsubscribe` stops it)
 
@@ -375,7 +377,7 @@ All code, comments, and variables are in English. The UI labels and messages are
 ## Security
 Whoever can use this server sees your cameras and recordings and can move the cameras. By default there is **no login**: everybody in your network has access.
 
-- **Set a login** with `AUTH_USER` and `AUTH_PASSWORD`. It protects the web UI, streams, recordings, the API and the WebSocket (HTTP Basic). After 20 wrong passwords within a minute a client address is blocked until that minute is over.
+- **Set a login** with `AUTH_USER` and `AUTH_PASSWORD`. It protects the web UI, streams, recordings, the API and the WebSocket (HTTP Basic). After 20 wrong passwords within a minute a client address (with IPv6 its /56 subnet) is blocked until that minute is over.
 - **Do not expose the port to the internet.** Use a VPN, or a reverse proxy with HTTPS and a login: without HTTPS, passwords and video are sent unencrypted.
 - **Behind a reverse proxy**, pass the original `Host` header on (nginx: `proxy_set_header Host $http_host;`) and forward WebSockets. Otherwise the server takes its own pages for a foreign web site; adding the public address to `ALLOWED_ORIGINS` helps as well. All clients share the limit for wrong passwords then.
 - **Other web sites** cannot read data, connect to the WebSocket or change settings, unless their origin is listed in `ALLOWED_ORIGINS`. They can still embed a stream (`<video src="...">`) and so start it if no login is set. Without a login, a DNS rebinding attack can bypass the origin check.
@@ -405,8 +407,11 @@ Whoever can use this server sees your cameras and recordings and can move the ca
 - Verify Eufy credentials in `data/config.json` are correct
 - Check the server log for authentication errors (debug view in the web UI, or the console / `docker logs`); set the Eufy SDK log level to `debug` for details of the login
 - Ensure port 3001 is not blocked by firewall
-- Captcha and 2FA requests of the Eufy login are shown as a dialog in the web UI; keep it open during the first login
-- WebSocket connections automatically reconnect after 5 seconds if disconnected unexpectedly
+- Captcha and 2FA requests of the Eufy login are shown as a dialog in the web UI. If the code expired, request a new one there; "Change account" opens the configuration. A closed dialog can be opened again with the button above the content
+- After a failed Eufy login (wrong password, cloud not reachable, session taken over by another client) the web UI shows the reason with a "Retry login" button. The server does not log in again by itself, because repeated logins make Eufy ask for captchas
+- WebSocket connections reconnect automatically: after 5 seconds, then with growing waits of up to a minute. The status bar shows the reason; click ⏻ to cancel, and again to connect at once
+- "Login required" in the status bar: the server refused the login (`AUTH_USER` / `AUTH_PASSWORD`), there are no further attempts until you click ⏻ or reload the page
+- "WebSocket refused" in the status bar: the server is reachable but does not accept the WebSocket, usually because of a reverse proxy, see [Security](#security)
 
 ### Performance issues
 - Adjust TRANSCODING_PRESET to a faster preset (e.g., `superfast` or `ultrafast`)

@@ -42,6 +42,10 @@
             <div id="device-info"></div>
         </aside>
         <main class="main-content" data-view="live">
+            <div id="login-notice" role="status" hidden>
+                <span id="login-notice-text"></span>
+                <button type="button" id="login-notice-btn" hidden></button>
+            </div>
             <div id="device-toolbar">
                 <button id="device-video-btn" class="connect" hidden>Start Video</button>
             </div>
@@ -399,6 +403,9 @@
         <div class="modal-content">
             <div class="modal-header">
                 <h2 id="login-title">Eufy Login</h2>
+                <button type="button" class="modal-close" id="login-close-btn" title="Close" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
             </div>
             <div class="modal-body">
                 <p id="login-text"></p>
@@ -407,7 +414,9 @@
                 <p id="login-error" role="alert"></p>
             </div>
             <div class="modal-footer">
-                <button id="login-submit-btn" class="primary">Submit</button>
+                <button type="button" id="login-account-btn">Change account</button>
+                <button type="button" id="login-restart-btn">Send new code</button>
+                <button type="button" id="login-submit-btn" class="primary">Submit</button>
             </div>
         </div>
     </dialog>
