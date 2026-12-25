@@ -179,6 +179,15 @@ function typeOf(value) {
 }
 
 /**
+ * Hide user and password of an RTSP URL (property rtspUrl); other values are returned unchanged
+ * @param {*} value - Property value
+ * @returns {*} Value that can be shown and logged
+ */
+function maskCredentials(value) {
+    return typeof value === 'string' ? value.replace(/^(rtsps?:\/\/).*@/i, '$1***@') : value;
+}
+
+/**
  * Build properties and meta data of a device
  * @param {Device} device - SDK device object
  * @param {Object} [info] - Cloud device info (name, model, sn, stationSn)
@@ -192,7 +201,7 @@ function buildDeviceProperties(device, info, withStorage = false) {
     const properties = {};
     for (const [name, prop] of Object.entries(sdkProperties)) {
         if (name === 'picture') continue;
-        properties[name] = plainValue(prop);
+        properties[name] = maskCredentials(plainValue(prop));
     }
 
     const groups = [];
@@ -302,4 +311,4 @@ function buildStorageProperties(storage) {
     return properties;
 }
 
-module.exports = { buildDeviceProperties, buildStorageProperties };
+module.exports = { buildDeviceProperties, buildStorageProperties, maskCredentials };

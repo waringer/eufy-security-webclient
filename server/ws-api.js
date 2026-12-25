@@ -10,11 +10,16 @@
  * WebSocket endpoint: ws://localhost:PORT/api
  */
 
+const http = require('http');
+
 const utils = require('./utils');
+const access = require('./access');
 
 const { WebSocketServer } = require('ws');
 const eufyVersion = require('./eufy-sdk').getSdkVersion();
 const serverVersion = require('../package.json').version;
+
+const MAX_MESSAGE_BYTES = 64 * 1024;     // Commands are small, larger messages close the connection
 
 let wss = null;                          // WebSocket Server instance
 const wsClients = new Set();             // Set of connected WebSocket clients
@@ -29,20 +34,30 @@ const messageHandlers = new Map();       // Map of command -> handler function
 function initWebSocketServer(httpServer, port) {
     wss = new WebSocketServer({
         noServer: true,        // Manual upgrade handling for path filtering
-        path: '/api'           // WebSocket endpoint path
+        path: '/api',          // WebSocket endpoint path
+        maxPayload: MAX_MESSAGE_BYTES
     });
 
     // Handle WebSocket upgrade requests
     httpServer.on('upgrade', (request, socket, head) => {
-        const pathname = new URL(request.url, `http://${request.headers.host}`).pathname;
+        // An exception here would end the server: nothing of the request is trusted to be well-formed
+        try {
+            // Only upgrade connections to /api endpoint
+            if (request.url.split('?')[0] !== '/api') return rejectUpgrade(socket, 404);
 
-        // Only upgrade connections to /api endpoint
-        if (pathname === '/api') {
+            // Browsers do not restrict WebSockets to the same origin, the server has to
+            if (!access.isAllowedOrigin(request)) {
+                utils.log(`❌ WebSocket connection from foreign origin refused: ${request.headers.origin}`, 'warn');
+                return rejectUpgrade(socket, 403);
+            }
+            const login = access.authenticate(request);
+            if (!login.ok) return rejectUpgrade(socket, login.status);
+
             wss.handleUpgrade(request, socket, head, (ws) => {
                 wss.emit('connection', ws, request);
             });
-        } else {
-            // Reject connections to other paths
+        } catch (error) {
+            utils.log(`❌ WebSocket upgrade failed: ${error.message}`, 'warn');
             socket.destroy();
         }
     });
@@ -124,6 +139,17 @@ function initWebSocketServer(httpServer, port) {
 }
 
 /**
+ * Refuse a WebSocket handshake with an HTTP status
+ * @param {net.Socket} socket - Socket of the upgrade request
+ * @param {number} status - HTTP status code
+ */
+function rejectUpgrade(socket, status) {
+    socket.on('error', () => { /* client is already gone */ });
+    socket.end(`HTTP/1.1 ${status} ${http.STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+        () => socket.destroy());
+}
+
+/**
  * Handle Log Subscription Commands
  * 'log.subscribe' sends the buffered server log and then every new entry, 'log.unsubscribe' stops that
  * @param {WebSocket} ws - Client WebSocket connection
@@ -152,7 +178,9 @@ function handleLogCommand(ws, message) {
  * @param {Object} message - Parsed JSON message object
  */
 function handleWebSocketMessage(ws, message) {
-    utils.log(`📨 WebSocket API message: ${JSON.stringify(message)}`, 'debug');
+    // Not the whole message: it can hold a captcha answer or 2FA code
+    const shown = (value) => String(value).slice(0, 64);
+    utils.log(`📨 WebSocket API message: ${shown(message.command)}${message.serialNumber ? ` (${shown(message.serialNumber)})` : ''}`, 'debug');
 
     // Server log subscription is handled here, independent of the Eufy handlers
     if (handleLogCommand(ws, message)) return;
@@ -266,37 +294,11 @@ function registerMessageHandler(messageType, handler) {
 }
 
 /**
- * Unregister Message Handler
- * Removes a previously registered command handler
- * @param {string} messageType - Command type to unregister
- * @returns {boolean} True if handler was found and removed
- */
-function unregisterMessageHandler(messageType) {
-    const removed = messageHandlers.delete(messageType);
-    if (removed) {
-        utils.log(`🗑️ Unregistered message handler for: ${messageType}`, 'debug');
-    }
-    return removed;
-}
-
-/**
- * Get Registered Message Types
- * Returns list of all currently registered command types
- * Useful for debugging and capability discovery
- * @returns {Array<string>} Array of registered command types
- */
-function getRegisteredMessageTypes() {
-    return Array.from(messageHandlers.keys());
-}
-
-/**
  * Module Exports
  * Exposes WebSocket server management and communication functions
  */
 module.exports = {
     initWebSocketServer,
     wsBroadcast,
-    registerMessageHandler,
-    unregisterMessageHandler,
-    getRegisteredMessageTypes
+    registerMessageHandler
 };

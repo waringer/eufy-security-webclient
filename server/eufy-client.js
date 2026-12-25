@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const utils = require('./utils');
 const { loadSdk, getSdkVersion } = require('./eufy-sdk');
-const { buildDeviceProperties, buildStorageProperties } = require('./property-meta');
+const { buildDeviceProperties, buildStorageProperties, maskCredentials } = require('./property-meta');
 const events = require('./events');
 
 const transcode = require('./transcode');
@@ -539,10 +539,12 @@ function handleDeviceEvent(e) {
     const sn = e.deviceSn;
 
     switch (e.eventName) {
-        case 'propertyChanged':
-            utils.log(`Property changed on device ${sn} - ${e.property}: ${JSON.stringify(e.value)}`, 'debug');
-            broadcastDeviceEvent('property changed', sn, { name: e.property, value: e.value });
+        case 'propertyChanged': {
+            const value = maskCredentials(e.value);
+            utils.log(`Property changed on device ${sn} - ${e.property}: ${JSON.stringify(value)}`, 'debug');
+            broadcastDeviceEvent('property changed', sn, { name: e.property, value });
             return;
+        }
         case 'dogDetected': {
             const name = e.kind === 'lick' ? 'dog lick detected' : e.kind === 'poop' ? 'dog poop detected' : 'dog detected';
             broadcastDeviceEvent(name, sn, { state: true });

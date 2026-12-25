@@ -8,7 +8,6 @@
  * - Device selection and property display
  * - Video streaming controls
  * - PTZ camera controls (presets, pan/tilt)
- * - Configuration modal
  * - Browser notifications
  * - Keyboard shortcuts
  * - Status indicators and debug logging
@@ -18,7 +17,9 @@
 
 // Global UI state
 let presetButtons = null;   // Number of preset position buttons to display
-let inConfig = false;       // True when config modal is open (disables keyboard shortcuts)
+const narrowLayout = window.matchMedia('(max-width: 768px), (max-height: 480px)');   // same condition as in styles.css
+const PTZ_REPEAT_MS = 500;  // Time between two steps while a pan / tilt button is held
+let ptzRepeatTimer = null;  // Runs while a pan / tilt button is held
 let lastDeviceInfo = null   // Last displayed device properties serial number
 const localStorageKeyLastDevice = 'eufyWebClientLastDevice';   // Device selected last time
 
@@ -45,6 +46,8 @@ function uiInit() {
     // Debug tab (client and server log)
     uiInitDebugPanel();
     uiInitKeyboardShortcuts();
+    uiConfigInit();
+    uiInitPtzPad();
     uiCheckNotificationsSupport();
     themeInit();
 
@@ -55,7 +58,7 @@ function uiInit() {
 
     // Config button: open configuration modal
     document.getElementById('config-btn').onclick = function () {
-        restGetConfig(uiOpenConfigModal);
+        restGetConfig(uiConfigOpen);
     }
 
     // Notification button: request browser notification permission
@@ -121,12 +124,12 @@ function uiInit() {
  * - Home: Return to home position
  * - Numpad 1-6: Preset positions
  * 
- * Disabled when config modal is open
+ * Disabled while a dialog is open (configuration, event popup, login)
  */
 function uiInitKeyboardShortcuts() {
     document.addEventListener('keydown', function (event) {
-        // Disable shortcuts when config modal is open
-        if (inConfig) return;
+        // Keys belong to an open dialog, e.g. digits typed on the numpad
+        if (document.querySelector('dialog[open]')) return;
 
         switch (event.code) {
             case 'ArrowUp':     // Pan up
@@ -260,12 +263,17 @@ function uiReset() {
  */
 function uiSendNotification(title, body) {
     if ("Notification" in window && Notification.permission === "granted") {
-        new Notification(title, {
-            body: body,
-            requireInteraction: false,
-            icon: 'favicon.ico'
-        });
-        debugConsoleLog("Notification sent:", title, body);
+        try {
+            new Notification(title, {
+                body: body,
+                requireInteraction: false,
+                icon: 'favicon.ico'
+            });
+            debugConsoleLog("Notification sent:", title, body);
+        } catch (e) {
+            // Chrome on Android only allows notifications of a service worker
+            debugConsoleLog("Notification not possible:", e.message);
+        }
     }
 }
 
@@ -790,6 +798,12 @@ function uiShowVideoButton(show) {
 function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = false } = {}) {
     const toolbarContainer = document.getElementById('device-toolbar');
 
+    // The presets may be outside the toolbar (narrow layout), so they are not removed with its content
+    uiStopPtz();
+    uiPtzError(null);
+    document.getElementById('toolbar-presets')?.remove();
+    document.getElementById('ptz-panel').hidden = !showPresets;
+
     // Switch between live view / picture and event list comes first, the video button (static element, keeps its state) next to it
     const videoBtn = document.getElementById('device-video-btn');
     toolbarContainer.replaceChildren(uiCreateViewSwitch(), videoBtn);
@@ -833,6 +847,7 @@ function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = f
 
             presetBox.appendChild(btn);
         }
+        uiPlacePresets();
     }
 
     if (calibrate) toolbarContainer.appendChild(uiCreateCalibrateButton());
@@ -855,6 +870,70 @@ function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = f
     wifi.appendChild(wifiBars);
 
     uiUpdateWifiBars();
+}
+
+/**
+ * Put the presets next to the pan / tilt buttons in the narrow layout, into the toolbar otherwise
+ */
+function uiPlacePresets() {
+    const presetBox = document.getElementById('toolbar-presets');
+    if (!presetBox) return;
+    if (narrowLayout.matches) document.getElementById('ptz-panel').appendChild(presetBox);
+    else (document.getElementById('toolbar-lens') || document.getElementById('device-video-btn')).after(presetBox);
+}
+
+/**
+ * Pan / tilt buttons of the narrow layout: a tap moves the camera one step, holding repeats the step.
+ * The camera only knows steps, so there is nothing to stop on release.
+ */
+function uiInitPtzPad() {
+    const pad = document.getElementById('ptz-pad');
+
+    pad.addEventListener('pointerdown', (e) => {
+        const button = e.target.closest('button');
+        if (!button || !e.isPrimary || e.button !== 0) return;
+
+        const deviceSn = uiGetDeviceSn();
+        const direction = parseInt(button.dataset.direction, 10);
+        button.setPointerCapture(e.pointerId);   // the release counts wherever the finger is by then
+        uiStopPtz();
+        eufyPanAndTilt(deviceSn, direction);
+        ptzRepeatTimer = setInterval(() => eufyPanAndTilt(deviceSn, direction), PTZ_REPEAT_MS);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(type, uiStopPtz);
+    window.addEventListener('blur', uiStopPtz);
+    document.addEventListener('visibilitychange', uiStopPtz);
+
+    // Keyboard and screen readers click without a pointer (detail 0)
+    pad.addEventListener('click', (e) => {
+        const button = e.target.closest('button');
+        if (button && e.detail === 0) eufyPanAndTilt(uiGetDeviceSn(), parseInt(button.dataset.direction, 10));
+    });
+    pad.addEventListener('contextmenu', (e) => e.preventDefault());   // long press on a phone
+
+    narrowLayout.addEventListener('change', () => {
+        uiStopPtz();
+        uiPlacePresets();
+    });
+}
+
+/**
+ * Stop repeating the pan / tilt step
+ */
+function uiStopPtz() {
+    clearInterval(ptzRepeatTimer);
+    ptzRepeatTimer = null;
+}
+
+/**
+ * Show whether the last pan / tilt command failed
+ * @param {string|null} errorMessage - Error message, or null for success
+ */
+function uiPtzError(errorMessage) {
+    const pad = document.getElementById('ptz-pad');
+    pad.classList.toggle('error', !!errorMessage);
+    pad.title = errorMessage ? `Moving the camera failed: ${errorMessage}` : '';
+    if (errorMessage) uiStopPtz();
 }
 
 const lensViews = new Map();    // Device serial -> selected lens ('all' or a lens id)
@@ -949,16 +1028,6 @@ function uiChangePositionPresetError(errorMessage) {
     }
 }
 
-/**
- * Show Pan/Tilt Controls
- * Future implementation for manual pan/tilt direction controls
- * @param {boolean} show - True to show controls, false to hide
- */
-function uiShowPanTiltControls(show) {
-    // TODO: implement pan/tilt controls UI
-    // document.getElementById('device-pan-tilt-controls').style.display = show ? 'block' : 'none';
-}
-
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -971,127 +1040,4 @@ function uiShowPanTiltControls(show) {
 function uiGetDeviceSn() {
     const select = document.getElementById('device-select');
     return select ? select.value : null;
-}
-
-// ============================================================================
-// Configuration Modal
-// ============================================================================
-
-/**
- * Open Configuration Modal
- * Displays configuration modal with current settings
- * 
- * Configurable settings:
- * - Eufy account (username, password, country)
- * - Video scaling resolution
- * - FFmpeg transcoding preset (ultrafast, veryfast, fast, medium)
- * - FFmpeg CRF quality (0-51, lower = better quality)
- * - FFmpeg thread count
- * - Short keyframe intervals (for lower latency)
- * - Size limit of the event cache on the server
- * 
- * @param {Object} config - Current configuration object
- */
-function uiOpenConfigModal(config) {
-    if (!config) {
-        uiShowConfigButton(false);
-        alert('Configuration not available');
-        return;
-    }
-
-    // Populate modal form fields with current configuration
-    document.getElementById('config-eufy-username').value = config.EUFY_CONFIG?.username || '';
-    document.getElementById('config-eufy-password').value = config.EUFY_CONFIG?.password || '';
-    document.getElementById('config-eufy-country').value = config.EUFY_CONFIG?.country || 'DE';
-    document.getElementById('config-video-scale').value = config.VIDEO_SCALE || '';
-    document.getElementById('config-transcoding-preset').value = config.TRANSCODING_PRESET || 'ultrafast';
-    document.getElementById('config-transcoding-crf').value = config.TRANSCODING_CRF || '';
-    document.getElementById('config-ffmpeg-threads').value = config.FFMPEG_THREADS || '';
-    document.getElementById('config-short-keyframes').checked = config.FFMPEG_SHORT_KEYFRAMES || false;
-    document.getElementById('config-hwaccel').value = config.HWACCEL || 'none';
-    document.getElementById('config-cache-max-mb').value = config.CACHE_MAX_MB ?? '';
-    document.getElementById('config-debug-mode').checked = debugMode;
-    document.getElementById('config-log-level').value = String(config.LOG_LEVEL ?? 2);
-    document.getElementById('config-ffmpeg-log-level').value = config.FFMPEG_LOG_LEVEL || 'warning';
-    document.getElementById('config-sdk-log-level').value = config.SDK_LOG_LEVEL || 'off';
-
-    // Display modal
-    const modal = document.getElementById('config-modal');
-    modal.classList.add('show');
-    inConfig = true;  // Disable keyboard shortcuts
-
-    // Setup password visibility toggle
-    const passwordToggleBtn = document.getElementById('password-toggle-btn');
-    const passwordInput = document.getElementById('config-eufy-password');
-
-    passwordToggleBtn.onclick = () => {
-        if (passwordInput.type === 'password') {
-            passwordInput.type = 'text';
-            passwordToggleBtn.textContent = '🙈';  // Hide password icon
-        } else {
-            passwordInput.type = 'password';
-            passwordToggleBtn.textContent = '👁';   // Show password icon
-        }
-    };
-
-    // Setup modal event listeners
-    const closeBtn = modal.querySelector('.modal-close');
-    const cancelBtn = document.getElementById('config-cancel-btn');
-    const saveBtn = document.getElementById('config-save-btn');
-
-    // Close modal helper
-    const closeModal = () => {
-        modal.classList.remove('show');
-        inConfig = false;  // Re-enable keyboard shortcuts
-
-        // Reset password field type
-        passwordInput.type = 'password';
-        passwordToggleBtn.textContent = '👁';
-    };
-
-    // Close button handler
-    closeBtn.onclick = closeModal;
-    cancelBtn.onclick = closeModal;
-
-    // Close modal when clicking outside content area
-    modal.onclick = (e) => {
-        if (e.target === modal) {
-            closeModal();
-        }
-    };
-
-    // Save configuration handler
-    saveBtn.onclick = async () => {
-        // Build new configuration object from form inputs
-        const newConfig = {
-            EUFY_CONFIG: {
-                username: document.getElementById('config-eufy-username').value,
-                password: document.getElementById('config-eufy-password').value,
-                country: document.getElementById('config-eufy-country').value
-            },
-            VIDEO_SCALE: document.getElementById('config-video-scale').value,
-            TRANSCODING_PRESET: document.getElementById('config-transcoding-preset').value,
-            TRANSCODING_CRF: document.getElementById('config-transcoding-crf').value,
-            FFMPEG_THREADS: document.getElementById('config-ffmpeg-threads').value,
-            FFMPEG_SHORT_KEYFRAMES: document.getElementById('config-short-keyframes').checked,
-            HWACCEL: document.getElementById('config-hwaccel').value,
-            CACHE_MAX_MB: document.getElementById('config-cache-max-mb').value,
-            LOG_LEVEL: parseInt(document.getElementById('config-log-level').value, 10),
-            FFMPEG_LOG_LEVEL: document.getElementById('config-ffmpeg-log-level').value,
-            SDK_LOG_LEVEL: document.getElementById('config-sdk-log-level').value
-        };
-
-        // Debug display is a setting of this browser, it is not sent to the server
-        setDebugMode(document.getElementById('config-debug-mode').checked);
-
-        // Send updated config to server; the dialog stays open if the server rejects it
-        saveBtn.disabled = true;
-        const err = await restPostConfig(newConfig);
-        saveBtn.disabled = false;
-        if (err) {
-            alert('Error saving configuration: ' + err);
-        } else {
-            closeModal();
-        }
-    };
 }

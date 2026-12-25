@@ -16,12 +16,17 @@ services:
       TRANSCODING_CRF: 23                # Constant Rate Factor (quality)
       VIDEO_SCALE: '1280:-2'              # Video scaling (width:height)
       FFMPEG_THREADS: 4                  # Number of ffmpeg threads
-      LOGGINGLEVEL: 2                    # Logging verbosity (0-3)
+      LOGGINGLEVEL: 2                    # Logging verbosity (0-4)
       FFMPEG_MINLOGLEVEL: warning        # ffmpeg log level
       FFMPEG_SHORT_KEYFRAMES: 'true'     # Use short keyframes (true/false)
       TRANSCODING_PRESET: ultrafast      # ffmpeg preset
       # RECORDING_RATE_LIMIT: 120        # Recording requests per minute and client (0 = no limit)
       # CACHE_MAX_MB: 1024               # Size limit of the event cache in ./data (MB)
+      # RECOMMENDED: login for the web UI, streams and API (both values are needed, see README, Security)
+      # AUTH_USER: admin
+      # AUTH_PASSWORD: 'choose-a-long-password'
+      # OPTIONAL: other web sites that may use the API (comma separated)
+      # ALLOWED_ORIGINS: https://dashboard.example.com
       # OPTIONAL: Intel GPU hardware acceleration (also enable the devices section below)
       # HWACCEL: vaapi                   # none | vaapi
       # LIBVA_DRIVER_NAME: i965          # only for older GPUs (e.g. Braswell, Haswell)
@@ -29,6 +34,8 @@ services:
     #   - /dev/dri:/dev/dri
     volumes:
       - ./data:/app/data                 # Persistent configuration storage
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
       interval: 30s

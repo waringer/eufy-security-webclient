@@ -367,9 +367,8 @@ function uiEventsOpenPopup(index) {
     document.getElementById('event-popup-prev').disabled = index <= 0;
     document.getElementById('event-popup-next').disabled = index >= eventsShown.length - 1;
 
-    // The arrow keys must not pan the camera while the popup is open
-    inConfig = true;
-    document.getElementById('event-popup').classList.add('show');
+    const popup = document.getElementById('event-popup');
+    if (!popup.open) popup.showModal();   // already open when stepping through the events
 }
 
 /**
@@ -378,11 +377,10 @@ function uiEventsOpenPopup(index) {
 function uiEventsClosePopup() {
     if (popupIndex < 0) return;
     popupIndex = -1;
-    document.getElementById('event-popup').classList.remove('show');
+    document.getElementById('event-popup').close();
     document.getElementById('event-popup-image').src = '';
     document.getElementById('event-popup-crops').replaceChildren();
     uiEventsResetRecording(null);
-    inConfig = false;
     if (eventsRefreshPending) uiEventsRefresh();
 }
 
@@ -523,6 +521,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const popup = document.getElementById('event-popup');
     document.getElementById('event-popup-close').addEventListener('click', uiEventsClosePopup);
     popup.addEventListener('click', (e) => { if (e.target === popup) uiEventsClosePopup(); });
+    popup.addEventListener('close', uiEventsClosePopup);   // closed by the browser, e.g. with the back gesture
     document.getElementById('event-popup-prev').addEventListener('click', () => uiEventsStepPopup(-1));
     document.getElementById('event-popup-next').addEventListener('click', () => uiEventsStepPopup(1));
     document.getElementById('event-popup-play').addEventListener('click', uiEventsPlayRecording);
@@ -534,6 +533,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     document.addEventListener('keydown', (e) => {
         if (popupIndex < 0) return;
+        if (document.getElementById('login-modal').open) return;   // lies above the popup
         if (e.target && e.target.tagName === 'VIDEO' && e.key !== 'Escape') return;   // arrows seek the video
         if (e.key === 'Escape') uiEventsClosePopup();
         else if (e.key === 'ArrowLeft') uiEventsStepPopup(-1);

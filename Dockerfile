@@ -17,8 +17,11 @@ WORKDIR /app
 # Copy package files
 COPY package*.json ./
 
-# Install production dependencies only
-RUN npm install --omit=dev && npm cache clean --force
+# No stack traces in error responses
+ENV NODE_ENV=production
+
+# Install production dependencies only, exactly the versions of the lockfile
+RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy application code
 COPY *.js ./

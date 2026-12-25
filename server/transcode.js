@@ -444,15 +444,6 @@ function stopTranscoding() {
 }
 
 /**
- * Clear Metadata
- * Resets video and audio metadata (used when restarting stream)
- */
-function clearMetadata() {
-    videoMetadata = null;
-    audioMetadata = null;
-}
-
-/**
  * Capture Snapshot
  * Detects keyframe segments (moof + mdat pairs) using adaptive size thresholding
  * Stores complete keyframe segments for snapshot extraction
@@ -651,15 +642,6 @@ function saveSnapshotToDisk() {
 }
 
 /**
- * Get Latest Snapshot
- * Returns in-memory snapshot buffer for live preview
- * @returns {Buffer|null} fMP4 snapshot buffer or null
- */
-function getLatestSnapshot() {
-    return lastSnapshotBuffer;
-}
-
-/**
  * Module Exports
  * Exposes transcoding functions, getters, and event emitter
  */
@@ -718,8 +700,6 @@ module.exports = {
     stopTranscoding,
     handleVideoData,
     handleAudioData,
-    clearMetadata,
-    getLatestSnapshot,
 
     // Event emitter for snapshot notifications
     event: ev,

@@ -19,6 +19,7 @@ const transcode = require('./transcode');
 const cache = require('./cache');
 const diskUsage = require('./disk-usage');
 const wsApi = require('./ws-api');
+const access = require('./access');
 
 // Directory for static files (HTML, CSS, JS)
 const STATIC_DIR = process.env.STATIC_DIR || path.join(require.main.path, 'public');
@@ -26,6 +27,8 @@ const STATIC_DIR = process.env.STATIC_DIR || path.join(require.main.path, 'publi
 const app = express();
 const PORT = 3001;
 const STREAM_START_TIMEOUT_MS = 30000;   // longer than the SDK's own live start deadline (25 s), which reports the reason
+
+const MAX_STREAM_BACKLOG_BYTES = 16 * 1024 * 1024;   // unsent video per client; a client that is further behind is dropped
 
 // Currently active streaming device (only one device can stream at a time)
 let currentDevice = null;
@@ -35,19 +38,16 @@ let currentDevice = null;
  * Sets up all HTTP endpoints, middleware, and WebSocket integration
  */
 function initRestServer() {
+    access.init();
     utils.log(`📺 Stream URL: http://localhost:${PORT}/<SERIAL_NUMBER>.mp4`, 'info');
     utils.log(`📁 Static files from: ${STATIC_DIR}`, 'info');
 
-    // Enable JSON body parsing for POST requests
-    app.use(express.json());
+    app.disable('x-powered-by');
+    app.use(setSecurityHeaders);
+    app.use(checkAccess);
 
-    // Enable CORS for cross-origin requests from web clients
-    app.use((req, res, next) => {
-        res.header('Access-Control-Allow-Origin', '*');
-        res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.header('Access-Control-Allow-Headers', 'Content-Type, Range');
-        next();
-    });
+    // Enable JSON body parsing for POST requests (after the access check: strangers cannot send bodies)
+    app.use(express.json());
 
     /**
      * fMP4 Live Stream Endpoint
@@ -74,7 +74,7 @@ function initRestServer() {
             if (!jpeg) return res.status(404).send('Unknown event');
 
             res.set('Content-Type', 'image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400, immutable');   // a record id never changes its image
+            res.set('Cache-Control', 'private, max-age=86400, immutable');   // a record id never changes its image
             res.send(jpeg);
         } catch (error) {
             utils.log(`❌ Event thumbnail ${recordId}: ${error.message}`, 'warn');
@@ -100,7 +100,7 @@ function initRestServer() {
             if (!jpeg) return res.status(404).send('Unknown picture');
 
             res.set('Content-Type', 'image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400, immutable');   // a picture id never changes its image
+            res.set('Cache-Control', 'private, max-age=86400, immutable');   // a picture id never changes its image
             res.send(jpeg);
         } catch (error) {
             utils.log(`❌ Event detection picture ${pictureId}: ${error.message}`, 'warn');
@@ -139,7 +139,7 @@ function initRestServer() {
             const file = await eufy.getEventRecording(recordId);
             if (!file) return res.status(404).send('No recording for this event');
 
-            res.set('Cache-Control', 'public, max-age=86400, immutable');   // a record id never changes its recording
+            res.set('Cache-Control', 'private, max-age=86400, immutable');   // a record id never changes its recording
             res.type('video/mp4');
             // ?download=<name>: save as file instead of playing (name reduced to safe characters)
             if (req.query.download !== undefined) {
@@ -238,6 +238,13 @@ function initRestServer() {
          */
         const streamDataHandler = (chunk) => {
             if (clientStream.active && !res.writableEnded && clientStream.hasReceivedInit) {
+                // Live video cannot wait for a slow client, and unsent data stays in memory
+                if (res.writableLength > MAX_STREAM_BACKLOG_BYTES) {
+                    utils.log('⚠️ Stream client is too slow, closing its connection', 'warn');
+                    clientStream.active = false;
+                    res.destroy();
+                    return;
+                }
                 try {
                     res.write(chunk);
                 } catch (e) {
@@ -339,10 +346,11 @@ function initRestServer() {
     /**
      * Configuration GET Endpoint
      * Route: GET /config
-     * Returns current server configuration
+     * Returns current server configuration (without the Eufy password)
      */
     app.get('/config', (req, res) => {
-        res.json(utils.loadConfig());
+        res.set('Cache-Control', 'no-store');
+        res.json(publicConfig(utils.loadConfig()));
     });
 
     /**
@@ -354,10 +362,7 @@ function initRestServer() {
     app.post('/config', (req, res) => {
         const newConfig = req.body || {};   // Express 5: undefined without a JSON body
         // Never write the password into the log (the log is visible in the web UI)
-        const loggedConfig = newConfig.EUFY_CONFIG && 'password' in newConfig.EUFY_CONFIG
-            ? { ...newConfig, EUFY_CONFIG: { ...newConfig.EUFY_CONFIG, password: '***' } }
-            : newConfig;
-        utils.log(`📝 Config update requested: ${JSON.stringify(loggedConfig)}`, 'debug');
+        utils.log(`📝 Config update requested: ${JSON.stringify(newConfig, (key, value) => key === 'password' ? '***' : value)}`, 'debug');
 
         // Whitelist of allowed configuration keys for security
         const allowedKeys = ['EUFY_CONFIG', 'TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
@@ -375,10 +380,20 @@ function initRestServer() {
             newConfig.CACHE_MAX_MB = utils.parseCacheLimit(newConfig.CACHE_MAX_MB, null);
             if (newConfig.CACHE_MAX_MB === null) invalid.push('CACHE_MAX_MB');
         }
+        for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES']) {
+            if (!(key in newConfig)) continue;
+            newConfig[key] = utils.parseTranscodingValue(key, newConfig[key]);
+            if (newConfig[key] === undefined) invalid.push(key);
+        }
+        if ('EUFY_CONFIG' in newConfig) {
+            newConfig.EUFY_CONFIG = parseEufyConfig(newConfig.EUFY_CONFIG);
+            if (!newConfig.EUFY_CONFIG) invalid.push('EUFY_CONFIG');
+        }
         if (invalid.length > 0) {
             return res.status(400).json({
                 success: false,
-                message: `Invalid value for ${invalid.join(', ')}`
+                message: `Invalid value for ${invalid.join(', ')}`,
+                invalidFields: invalid
             });
         }
 
@@ -396,7 +411,7 @@ function initRestServer() {
         for (const key of Object.keys(newConfig)) {
             if (allowedKeys.includes(key)) {
                 // Track only fields that actually changed (avoid unnecessary restarts).
-                // EUFY_CONFIG is merged first: the form does not send every subfield (e.g. persistentDir)
+                // EUFY_CONFIG is merged first: not every subfield is sent (unchanged password, persistentDir)
                 const next = key === 'EUFY_CONFIG' ? { ...CONFIG[key], ...newConfig[key] } : newConfig[key];
                 if (JSON.stringify(CONFIG[key]) !== JSON.stringify(next)) {
                     CONFIG[key] = next;
@@ -437,7 +452,7 @@ function initRestServer() {
 
             if (needsEufyRestart) {
                 utils.log('🔄 Restarting Eufy client due to config changes', 'debug');
-                eufy.close();
+                eufy.close().catch(error => utils.log(`❌ Closing the Eufy connection failed: ${error.message}`, 'warn'));
                 eufy.connect(CONFIG.EUFY_CONFIG);
             }
 
@@ -446,7 +461,7 @@ function initRestServer() {
                 message: 'Configuration updated successfully',
                 updatedFields: updatedFields,
                 saved: true,
-                config: CONFIG
+                config: publicConfig(CONFIG)
             });
         } else {
             // Valid fields, but nothing changed: not an error
@@ -455,7 +470,7 @@ function initRestServer() {
                 message: 'Configuration unchanged',
                 updatedFields: [],
                 saved: true,
-                config: CONFIG
+                config: publicConfig(CONFIG)
             });
         }
     });
@@ -471,7 +486,6 @@ function initRestServer() {
             .join('\n');
         // Log lines can carry request data (e.g. serial numbers from URLs): plain text, never sniffed as HTML
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Disposition', 'attachment; filename="eufy-server.log"');
         res.send(text + '\n');
     });
@@ -494,9 +508,11 @@ function initRestServer() {
     /**
      * Health Check Endpoint
      * Route: GET /health
-     * Returns current server status and streaming information
+     * Returns current server status and streaming information.
+     * Open without login for health checks, which then only get the status.
      */
     app.get('/health', (req, res) => {
+        if (!res.locals.authenticated) return res.json({ status: 'ok' });
         res.json({
             status: 'ok',
             eufyConnected: eufy.isConnected(),
@@ -511,18 +527,6 @@ function initRestServer() {
         });
     });
 
-    /**
-     * Shutdown Endpoint
-     * Route: GET /quit
-     * Gracefully shuts down the server
-     */
-    app.get('/quit', (req, res) => {
-        res.json({ status: 'shutting down' });
-        utils.log('🛑 Shutting down...', 'warn');
-        transcode.stopTranscoding();
-        process.exit(0);
-    });
-
     // Serve static files (HTML, CSS, JS) for the web UI
     app.use(express.static(STATIC_DIR, {
         index: 'index.html',
@@ -532,13 +536,104 @@ function initRestServer() {
         setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache')
     }));
 
+    // Errors (e.g. an unreadable JSON body): no details or stack traces to the client
+    app.use((error, req, res, next) => {
+        const status = error.status >= 400 && error.status < 500 ? error.status : 500;
+        utils.log(`❌ ${req.method} ${req.path}: ${error.message}`, status === 500 ? 'error' : 'warn');
+        if (res.headersSent) return res.destroy();
+        res.status(status).json({ success: false, message: status === 500 ? 'Internal error (see server log)' : 'Invalid request' });
+    });
+
     const server = app.listen(PORT, () => {
         utils.log(`🌐 HTTP server running at http://localhost:${PORT}`, 'info');
         utils.log(`📺 Stream format: http://localhost:${PORT}/<SERIAL_NUMBER>.mp4`, 'info');
     });
 
     // Initialize WebSocket API on /api path for real-time communication
-    wsApi.initWebSocketServer(server, PORT, getServerStatus);
+    wsApi.initWebSocketServer(server, PORT);
+}
+
+/**
+ * Middleware: headers that limit what a browser does with the responses
+ */
+function setSecurityHeaders(req, res, next) {
+    res.set({
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': [
+            "default-src 'self'",
+            "img-src 'self' blob: data:",       // pictures from the WebSocket, captcha
+            "media-src 'self' blob:",           // live stream (MediaSource)
+            "connect-src 'self' blob:",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'self'",
+            ["frame-ancestors 'self'", ...access.allowedOrigins].join(' ')
+        ].join('; ')
+    });
+    next();
+}
+
+/**
+ * Middleware: CORS for the origins in ALLOWED_ORIGINS, no changes from foreign origins, login
+ */
+function checkAccess(req, res, next) {
+    res.vary('Origin');
+    if (access.isListedOrigin(req)) {
+        res.set({
+            'Access-Control-Allow-Origin': req.headers.origin,
+            'Access-Control-Allow-Credentials': 'true',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Range, Authorization'
+        });
+    }
+    if (req.method === 'OPTIONS') return res.status(204).end();   // a preflight never carries credentials
+
+    // Other origins cannot read responses, but a request that changes something must not even be processed
+    if (!['GET', 'HEAD'].includes(req.method) && !access.isAllowedOrigin(req)) {
+        return res.status(403).json({ success: false, message: 'Origin not allowed' });
+    }
+
+    const login = access.authenticate(req);
+    res.locals.authenticated = login.ok;
+    if (login.setCookie) res.set('Set-Cookie', login.setCookie);
+    if (login.ok || req.path === '/health') return next();
+
+    if (login.status === 401) res.set('WWW-Authenticate', 'Basic realm="Eufy Security Web Client", charset="UTF-8"');
+    res.status(login.status).send(login.status === 429 ? 'Too many failed logins, try again in a minute' : 'Login required');
+}
+
+/**
+ * Configuration as sent to clients: tells whether a password is set, but not which
+ * @param {Object} config - Server configuration
+ * @returns {Object} Copy without the password
+ */
+function publicConfig(config) {
+    const { password, ...eufyConfig } = config.EUFY_CONFIG || {};
+    return { ...config, EUFY_CONFIG: { ...eufyConfig, passwordSet: !!password } };
+}
+
+/**
+ * Account settings of a config request. Other fields are dropped: persistentDir decides where the
+ * login tokens are written and can only be set in config.json.
+ * @param {*} value - EUFY_CONFIG of the request
+ * @returns {Object|null} { username?, password?, country? } (no password = unchanged), null if invalid
+ */
+function parseEufyConfig(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+
+    const result = {};
+    for (const key of ['username', 'password', 'country']) {
+        if (value[key] === undefined) continue;
+        if (typeof value[key] !== 'string') return null;
+        result[key] = value[key];
+    }
+    if (!result.password) delete result.password;
+    if (result.country !== undefined) {
+        result.country = result.country.trim().toUpperCase();
+        if (!/^[A-Z]{2}$/.test(result.country)) return null;
+    }
+    return result;
 }
 
 /**
@@ -555,25 +650,6 @@ function parseRateLimit(value, fallback) {
     return fallback;
 }
 
-/**
- * Get Server Status
- * Returns current operational status for WebSocket API and monitoring
- * @returns {Object} Server status including connection states and active streams
- */
-function getServerStatus() {
-    return {
-        eufyConnected: eufy.isConnected(),
-        streamClients: utils.getActiveStreamClients().size,
-        transcoding: transcode.isTranscoding,
-        currentDevice: currentDevice,
-        wsClients: wsApi.getClientCount(),
-        videoMetadata: transcode.videoMetadata,
-        audioMetadata: transcode.audioMetadata
-    };
-}
-
 module.exports = {
-    initRestServer,
-    wsEmitEvent: wsApi.wsEmitEvent,
-    wsBroadcast: wsApi.wsBroadcast
+    initRestServer
 };

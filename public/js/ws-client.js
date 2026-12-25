@@ -307,7 +307,7 @@ function eufyParseResultMessage(message) {
             if (message.success && message.result) uiDebugShowP2pPaths(message.result.stations);
             break;
 
-        case 'device.get_commands':  // Available device commands  // Available device commands
+        case 'device.get_commands':  // Available device commands
             if (message.result && message.result.serialNumber === uiGetDeviceSn()) {
                 if (Array.isArray(message.result.commands)) {
                     // Show/hide UI controls based on device capabilities
@@ -316,7 +316,6 @@ function eufyParseResultMessage(message) {
                         views: message.result.views,
                         calibrate: message.result.commands.includes('deviceCalibrate')
                     });
-                    uiShowPanTiltControls(message.result.commands.includes('devicePanAndTilt'));
                 }
             }
             break;
@@ -363,7 +362,7 @@ function eufyParseResultMessage(message) {
             break;
 
         case 'device.pan_and_tilt':  // Pan/tilt command result
-            // Future implementation for manual pan/tilt control
+            uiPtzError(message.success ? null : message.errorCode || 'unknown error');
             break;
 
         default:
@@ -745,7 +744,7 @@ function loginShowDialog(login) {
 
     if (status !== 'captcha' && status !== '2fa') {
         loginDialogStatus = null;
-        modal.classList.remove('show');
+        modal.close();
         return;
     }
 
@@ -766,7 +765,7 @@ function loginShowDialog(login) {
     }
 
     loginDialogStatus = status;
-    modal.classList.add('show');
+    if (!modal.open) modal.showModal();
     input.focus();
 }
 
@@ -786,6 +785,14 @@ function loginSubmit() {
 
 document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('login-submit-btn').addEventListener('click', loginSubmit);
+
+    // The dialog stays until the login is answered. The browser closes it on a repeated Escape even if
+    // 'cancel' is prevented, so the key itself is caught as well
+    const modal = document.getElementById('login-modal');
+    modal.addEventListener('cancel', (e) => e.preventDefault());
+    modal.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') e.preventDefault();
+    });
     document.getElementById('login-input').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') loginSubmit();
     });

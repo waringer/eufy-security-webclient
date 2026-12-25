@@ -30,6 +30,19 @@ const SDK_LOG_LEVELS = ['off', 'error', 'warn', 'info', 'debug'];
 // ffmpeg -loglevel values
 const FFMPEG_LOG_LEVELS = ['quiet', 'panic', 'fatal', 'error', 'warning', 'info', 'verbose', 'debug', 'trace'];
 
+// Encoder presets of libx264
+const TRANSCODING_PRESETS = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'];
+
+// Transcoding options that end up in the ffmpeg arguments: values used when the configured one is not valid
+const SAFE_TRANSCODING_VALUES = {
+    TRANSCODING_PRESET: 'ultrafast',
+    TRANSCODING_CRF: '23',
+    VIDEO_SCALE: '1280:-2',
+    FFMPEG_THREADS: '4',
+    FFMPEG_SHORT_KEYFRAMES: false
+};
+const warnedValues = new Set();   // options already reported as invalid (the configuration is loaded often)
+
 // Size limit of the event cache in MB
 const DEFAULT_CACHE_MAX_MB = 1024;
 const MIN_CACHE_MAX_MB = 100;
@@ -107,12 +120,29 @@ function loadConfig() {
                 const { language, ...eufyConfig } = savedConfig.EUFY_CONFIG;
                 savedConfig.EUFY_CONFIG = eufyConfig;
             }
-            return { ...DEFAULT_CONFIG, ...savedConfig };
+            return checkTranscodingValues({ ...DEFAULT_CONFIG, ...savedConfig });
         }
     } catch (err) {
         log(`⚠️ Failed to load config from ${CONFIG_FILE}: ${err.message}`, 'warn');
     }
-    return { ...DEFAULT_CONFIG };
+    return checkTranscodingValues({ ...DEFAULT_CONFIG });
+}
+
+/**
+ * Replace invalid transcoding values of a loaded configuration (config.json or environment)
+ * @param {Object} config - Configuration, changed in place
+ * @returns {Object} The same configuration
+ */
+function checkTranscodingValues(config) {
+    for (const [key, fallback] of Object.entries(SAFE_TRANSCODING_VALUES)) {
+        const value = parseTranscodingValue(key, config[key]);
+        if (value === undefined && !warnedValues.has(key)) {
+            warnedValues.add(key);
+            log(`⚠️ Invalid value for ${key} in the configuration, using ${fallback}`, 'warn');
+        }
+        config[key] = value === undefined ? fallback : value;
+    }
+    return config;
 }
 
 /**
@@ -124,7 +154,13 @@ function loadConfig() {
 function saveConfig(config) {
     try {
         checkDataDir();
-        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+        // Contains the Eufy password: readable for the owner only
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
+        try {
+            fs.chmodSync(CONFIG_FILE, 0o600);   // the mode above does not apply to an existing file
+        } catch (err) {
+            log(`Permissions of ${CONFIG_FILE} not changed: ${err.message}`, 'debug');
+        }
         log(`💾 Configuration saved to ${CONFIG_FILE}`, 'debug');
         return true;
     } catch (err) {
@@ -208,6 +244,31 @@ function parseLogLevel(value, fallback) {
 function parseCacheLimit(value, fallback) {
     const limit = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN;
     return Number.isInteger(limit) && limit >= MIN_CACHE_MAX_MB && limit <= MAX_CACHE_MAX_MB ? limit : fallback;
+}
+
+/**
+ * Parse Transcoding Value
+ * Checks an option that is passed to ffmpeg. VIDEO_SCALE becomes part of a filter graph, where anything but plain
+ * numbers could add further filters (which can read and write files).
+ * @param {string} key - Key of SAFE_TRANSCODING_VALUES
+ * @param {*} value - Configured value
+ * @returns {string|boolean|undefined} Normalized value, undefined if it is not valid
+ */
+function parseTranscodingValue(key, value) {
+    if (key === 'FFMPEG_SHORT_KEYFRAMES') {
+        return value === true || value === 'true' ? true : value === false || value === 'false' ? false : undefined;
+    }
+    if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+
+    const text = String(value).trim();
+    const isNumber = (max) => /^\d{1,2}$/.test(text) && Number(text) <= max;
+    switch (key) {
+        case 'VIDEO_SCALE': return /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(text) ? text : undefined;   // empty = no scaling
+        case 'TRANSCODING_PRESET': return TRANSCODING_PRESETS.includes(text) ? text : undefined;
+        case 'TRANSCODING_CRF': return isNumber(51) ? text : undefined;
+        case 'FFMPEG_THREADS': return isNumber(64) ? text : undefined;                             // 0 = automatic
+        default: return undefined;
+    }
 }
 
 /**
@@ -436,6 +497,7 @@ module.exports = {
     loadConfig,
     saveConfig,
     parseCacheLimit,
+    parseTranscodingValue,
     DEFAULT_CACHE_MAX_MB,
 
     // Snapshot and hash management

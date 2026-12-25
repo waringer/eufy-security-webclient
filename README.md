@@ -7,6 +7,7 @@ A web-based client and video transcoding server using [eufy-sdk](https://github.
 - **Automatic snapshot extraction** from video stream with adaptive keyframe detection
 - **Device selection and control** via intuitive web UI
 - **Comprehensive device property display** with collapsible, grouped sections and pinning support
+- **Usable on phones**: one-column layout with pan and tilt buttons on narrow screens
 - **Theme switcher** with light and dark mode support (persisted in browser)
 - **Fast, low-latency playback** using Media Source Extensions (MSE)
 - **Auto-reconnect** for WebSocket connections with visual countdown
@@ -21,6 +22,7 @@ A web-based client and video transcoding server using [eufy-sdk](https://github.
 - **Hardware acceleration** with Intel GPUs (VAAPI) for decoding, scaling and encoding on weak CPUs
 - **Debug view** in the web UI with the client log and the live server log (level filter, download)
 - **Log levels for server, ffmpeg and Eufy SDK** set in the web UI, applied without restart
+- **Optional login** and protection against access by other web sites, see [Security](#security)
 - **Health check endpoint** for monitoring server status
 - **Docker support** for easy deployment
 - **Modular architecture** with separated UI, video, and WebSocket logic
@@ -36,6 +38,7 @@ eufy-security-webclient/
 │   ├── js/               # Client-side JavaScript
 │   │   ├── main.js               # Application initialization
 │   │   ├── ui.js                 # UI event handling and DOM manipulation
+│   │   ├── ui-config.js          # Configuration dialog
 │   │   ├── ui-deviceproperties.js # Device property definitions and display
 │   │   ├── ui-events.js          # Event list, event popup and live refresh
 │   │   ├── ui-debug.js           # Debug view (client and server log)
@@ -43,9 +46,12 @@ eufy-security-webclient/
 │   │   ├── ws-client.js          # WebSocket client communication
 │   │   └── theme-switcher.js     # Theme switching logic
 │   ├── index.html        # Main HTML UI
+│   ├── pin-empty.svg     # Pin icons of the property groups
+│   ├── pin-filled.svg
 │   └── favicon.ico       # Favicon
 ├── .github/workflows/     # GitHub Actions: builds and publishes the Docker image
 ├── server/                # Server-side modules
+│   ├── access.js         # Origin check and optional login
 │   ├── eufy-client.js    # Eufy Security Client integration
 │   ├── eufy-sdk.js       # Loader for the ESM-only eufy-sdk
 │   ├── cache.js          # Size limit of the event cache on disk
@@ -59,6 +65,7 @@ eufy-security-webclient/
 │   └── utils.js          # Utility functions and configuration
 ├── main.js                # Main server entry point
 ├── package.json           # Project dependencies
+├── package-lock.json      # Exact dependency versions, used by the Docker build
 ├── Dockerfile             # Docker image configuration
 ├── docker-compose.yml     # Docker Compose setup
 ├── LICENSE                # BSD-3-Clause license
@@ -80,7 +87,7 @@ The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions 
 |-----|---------|
 | `latest` | Newest release |
 | `X.Y` (e.g. `0.8`) | Newest release of this version line |
-| `X.Y.Z` (e.g. `0.8.0`) | Exactly this release |
+| `X.Y.Z` (e.g. `0.8.1`) | Exactly this release |
 
 The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
 
@@ -115,6 +122,8 @@ Or without Compose: `docker build -t eufy-security-webclient .`
 The `-v ./data:/app/data` volume mount ensures configuration and Eufy authentication data persist across container restarts.
 
 **First-time setup**: Create `data/config.json` to add your Eufy credentials before starting the server or set Environment Variables and change Eufy settings using the web UI.
+
+Set up a login as well, see [Security](#security).
 
 ### 2. Local (npm)
 
@@ -163,8 +172,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | EUFY_CONFIG.country     | DE                     | Country code (US, DE, UK, etc.) |
 | TRANSCODING_PRESET      | ultrafast              | ffmpeg preset for transcoding |
 | TRANSCODING_CRF         | 23                     | ffmpeg CRF value (quality, 0-51) |
-| VIDEO_SCALE             | 1280:-2                | ffmpeg video scaling |
-| FFMPEG_THREADS          | 4                      | Number of ffmpeg threads |
+| VIDEO_SCALE             | 1280:-2                | Video scaling `width:height` (`-2` = keep the aspect ratio, empty = no scaling). Only plain numbers, no ffmpeg expressions like `iw/2` |
+| FFMPEG_THREADS          | 4                      | Number of ffmpeg threads (0-64, 0 = automatic) |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
 | HWACCEL                 | none                   | Hardware acceleration: `none` (libx264) or `vaapi` (Intel GPU, see below) |
 | LOG_LEVEL               | 2 (or `LOGGINGLEVEL`)  | Server log level (0=error, 1=warn, 2=info, 3=debug, 4=trace; 4 also writes a detailed ffmpeg log to `data/ffmpeg-logs`, at most 50 MB) |
@@ -190,6 +199,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | DATA_DIR                | ./data                 | Path for persistent configuration storage |
 | CACHE_MAX_MB            | 1024                   | Size limit of the event cache in MB (100-1000000) |
 | RECORDING_RATE_LIMIT    | 120                    | Requests per minute and client to `/event-video` (`0` = no limit). Behind a reverse proxy all clients share one limit |
+| AUTH_USER, AUTH_PASSWORD | (none)                | Login for the web UI, streams and API, see [Security](#security). The server does not start if only one of them is set |
+| ALLOWED_ORIGINS         | (none)                 | Comma separated origins of other web sites that may use the API, e.g. `https://dashboard.example.com` |
 
 You can set these in your `docker-compose.yml`, Docker run command, or as environment variables locally.
 
@@ -221,10 +232,10 @@ Tested with a Celeron N3150 (Braswell, i965 driver): `VIDEO_SCALE` `1152:-2` (ha
    - Pinned sections remain open and are remembered in your browser
    - "HomeBase Storage" shows usage and health of the internal storage and the drive of a HomeBase 3 (also for the cameras behind it)
 4. Click "Start Video" (next to the "Live" / "Events" switch) to begin streaming
-5. Use the control buttons or keyboard shortcuts for PTZ and presets
+5. Use the control buttons or keyboard shortcuts for PTZ and presets. On narrow screens, pan and tilt buttons are shown below the picture (beside it in landscape): a tap moves the camera one step, holding a button repeats it
    - **Lens**: a camera that can stream its lenses separately has a lens selection in the toolbar. All viewers of a camera share one stream, so the lens cannot be changed while somebody else is watching
    - **Calibrate**: calibrates the pan and tilt motors (only shown for cameras that support it, the camera moves)
-6. Click ⚙ to adjust the configuration (Eufy account, transcoding, logging) in real-time (if available)
+6. Click ⚙ to adjust the configuration (account, video, storage, logging) in real-time (if available). Only changed settings are sent; the dialog tells beforehand when saving restarts a running video or reconnects to the Eufy Cloud
 7. Use the theme toggle button (🔆/🌙) to switch between light and dark mode
 8. Use the "Live" / "Events" switch in the toolbar to change between the live view and the event list ("Debug" is added in debug mode)
 
@@ -233,6 +244,8 @@ The ⏻ icon at the right of the header shows the connection to the server (gree
 **Note**: Device selection and the device refresh button are locked while video is streaming to prevent conflicts. Stop the video before switching devices.
 
 ### Direct Video Stream Access
+With a [login](#security) the player has to send it, e.g. `http://user:password@localhost:3001/<SERIAL_NUMBER>.mp4`.
+
 You can access the transcoded video stream directly without using the web interface:
 - **URL format**: `http://localhost:3001/<SERIAL_NUMBER>.mp4`
 - **Example**: `http://localhost:3001/T8410P11234567890.mp4`
@@ -275,26 +288,27 @@ The web client displays real-time notifications for:
 - **Person and stranger detection events**
 - **Pet, vehicle, sound and crying detection events**
 
-The browser's native notification system is used.
+The browser's native notification system is used. Browsers only allow it for pages opened via HTTPS or `localhost`, and the web client has to be open. Chrome on Android does not show these notifications.
 
 ### Keyboard Shortcuts
 - **Arrow Keys**: PTZ control (Pan/Tilt - Up/Down/Left/Right)
 - **Home Key**: Activate guard/patrol mode (camera scans right-left-center)
 - **Numpad 1-6**: Quick access to camera presets (positions 1-6)
 
-**Note**: Keyboard shortcuts only work when PTZ controls are available for the selected device.
+**Note**: Keyboard shortcuts only work when PTZ controls are available for the selected device, and not while a dialog is open.
 
 ### API Endpoints
-- **GET /health**: Health check endpoint returning the connection, stream and transcoding status
-- **GET /config**: Get current configuration
-- **POST /config**: Update configuration (JSON body)
+With a [login](#security) all endpoints except `/health` need HTTP Basic authentication.
+
+- **GET /health**: Health check endpoint returning the connection, stream and transcoding status (without login only `status`)
+- **GET /config**: Get current configuration. The Eufy password is not included, `EUFY_CONFIG.passwordSet` tells whether one is set
+- **POST /config**: Update configuration (JSON body). An empty or missing `EUFY_CONFIG.password` leaves the password unchanged; `EUFY_CONFIG.persistentDir` can only be set in `config.json`. Only the given options are changed. Invalid values are refused with status 400, `invalidFields` lists the options
 - **GET /:serialNumber.mp4**: Video transcoding stream endpoint (e.g., `/T8410P11234567890.mp4`)
 - **GET /event-thumb/:recordId**: JPEG thumbnail of an event (only for events of a list the server delivered)
 - **GET /event-crop/:pictureId**: JPEG detection picture of an event (only for events of a list the server delivered)
 - **GET /event-video/:recordId**: MP4 recording of an event, with Range support for seeking; `?download=<name>` sends it as file `<name>.mp4` (only for events of a list the server delivered; at most 120 requests per minute and client, see `RECORDING_RATE_LIMIT`)
 - **GET /disk-usage**: Usage of the data folder per area with its limit, and free space of the disk (bytes)
 - **GET /logs**: The last 1000 server log entries as text file
-- **GET /quit**: Gracefully shut down the server
 - **Static files**: All files in `/public` are served at the root path
 
 ### WebSocket API
@@ -305,6 +319,7 @@ The server provides a JSON-based WebSocket API at `ws://localhost:3001/api` for:
 - Event history of a device (`device.get_events`)
 - Storage report of a HomeBase 3 (`station.get_storage`)
 - Calibration of the pan and tilt motors (`device.calibrate`)
+- P2P connection of each station, direct or via relay (`driver.get_p2p_status`, changes are sent as `p2p path` event)
 - Server log (`log.subscribe` sends the buffered entries and then every new one, `log.unsubscribe` stops it)
 
 See [server/ws-api.js](server/ws-api.js) and the command handlers in [server/eufy-client.js](server/eufy-client.js) for details.
@@ -312,7 +327,8 @@ See [server/ws-api.js](server/ws-api.js) and the command handlers in [server/euf
 ## Development
 
 ### Debug Mode
-Open the configuration dialog (⚙) and enable "Show debug tab in this browser". The setting is stored per browser. It turns on detailed console logs and adds a "Debug" view next to "Live" / "Events" with:
+Open the configuration dialog (⚙) and enable "Show debug tab" in the "Logging" section. The setting is stored per browser. It turns on detailed console logs and adds a "Debug" view next to "Live" / "Events" with:
+- the P2P connection of each station: direct or via relay, and since when
 - the storage of the server: size and limit of the event cache and the ffmpeg trace log, and the free disk space (red if the disk would be full before the limits take effect); the arrow button shows the details
 - the client log (requests and received data of this web client)
 - the server log (the last 1000 entries, then live), with a level filter and a download (`GET /logs`)
@@ -328,6 +344,7 @@ The project follows a modular architecture:
 - **main.js**: Main entry point, initializes all modules
 - **server/eufy-client.js**: Integration with @mega-yfue/eufy-sdk (login incl. captcha/2FA, livestream, events)
 - **server/eufy-sdk.js**: Loads the ESM-only SDK into the CommonJS server
+- **server/access.js**: Origin check and optional login for HTTP and WebSocket
 - **server/events.js**: Event history, thumbnails and detection pictures, read from the station over P2P
 - **server/cache.js**: Keeps the cached event pictures and recordings within the size limit
 - **server/property-meta.js**: Device properties and their description for the generic property display
@@ -341,6 +358,7 @@ The project follows a modular architecture:
 **Frontend (Browser):**
 - **js/main.js**: Application initialization and configuration
 - **js/ui.js**: UI event handlers and DOM manipulation
+- **js/ui-config.js**: Configuration dialog: fields, validation and change detection
 - **js/ui-deviceproperties.js**: Device property definitions, formatting, and grouped display logic
 - **js/ui-events.js**: Event list with day navigation, event popup and live refresh
 - **js/ui-debug.js**: Debug view with client log and live server log
@@ -353,6 +371,18 @@ The project follows a modular architecture:
 - **index.html**: UI structure
 
 All code, comments, and variables are in English. The UI labels and messages are also in English by default.
+
+## Security
+Whoever can use this server sees your cameras and recordings and can move the cameras. By default there is **no login**: everybody in your network has access.
+
+- **Set a login** with `AUTH_USER` and `AUTH_PASSWORD`. It protects the web UI, streams, recordings, the API and the WebSocket (HTTP Basic). After 20 wrong passwords within a minute a client address is blocked until that minute is over.
+- **Do not expose the port to the internet.** Use a VPN, or a reverse proxy with HTTPS and a login: without HTTPS, passwords and video are sent unencrypted.
+- **Behind a reverse proxy**, pass the original `Host` header on (nginx: `proxy_set_header Host $http_host;`) and forward WebSockets. Otherwise the server takes its own pages for a foreign web site; adding the public address to `ALLOWED_ORIGINS` helps as well. All clients share the limit for wrong passwords then.
+- **Other web sites** cannot read data, connect to the WebSocket or change settings, unless their origin is listed in `ALLOWED_ORIGINS`. They can still embed a stream (`<video src="...">`) and so start it if no login is set. Without a login, a DNS rebinding attack can bypass the origin check.
+- **The data folder** contains your Eufy password and login tokens in plain text. Keep it private and out of public backups.
+- **The container runs as root**, so that it can use existing data folders and the GPU device. If the data folder belongs to another user, you can run it as that user with `user: "1000:1000"` in `docker-compose.yml` (hardware acceleration also needs the group of `/dev/dri/renderD128` in `group_add`).
+
+**Updating from version 0.8.0 or older**: these versions sent the Eufy password to every client that asked for the configuration, including web sites opened in a browser of the same network. Change your Eufy password after the update. `GET /quit` was removed, stop the container or process instead. Other web sites that use the API have to be listed in `ALLOWED_ORIGINS` now. `VIDEO_SCALE` only accepts plain numbers; an ffmpeg expression in an existing configuration is replaced by `1280:-2`.
 
 ## Notes
 - **Direct Eufy Cloud connection**: This server connects directly to the Eufy Cloud using your credentials. No separate eufy-security-ws server is needed.
@@ -406,7 +436,9 @@ On Home Assistant OS (add-on) the host sysctls are not user-configurable. There 
 - A new event appears in the list a few seconds after it started; its duration and detections follow when the recording has ended
 
 ### Notification issues
+- Open the web client via HTTPS or `localhost`; browsers block notifications on other plain HTTP addresses
 - Ensure browser notifications are enabled for the site
+- Chrome on Android does not support the notifications of this web client
 - Check browser console for permission-related errors
 
 ### Multiple devices / concurrent streams
