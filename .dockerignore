@@ -2,5 +2,8 @@ node_modules
 npm-debug.log
 .git
 .gitignore
+.github
 *.md
 .env
+# Runtime data, contains the Eufy credentials
+data

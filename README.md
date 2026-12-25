@@ -44,6 +44,7 @@ eufy-security-webclient/
 │   │   └── theme-switcher.js     # Theme switching logic
 │   ├── index.html        # Main HTML UI
 │   └── favicon.ico       # Favicon
+├── .github/workflows/     # GitHub Actions: builds and publishes the Docker image
 ├── server/                # Server-side modules
 │   ├── eufy-client.js    # Eufy Security Client integration
 │   ├── eufy-sdk.js       # Loader for the ESM-only eufy-sdk
@@ -73,19 +74,44 @@ eufy-security-webclient/
 
 ### 1. Docker (Recommended)
 
-#### Build and Run with Docker Compose
-```sh
-docker-compose up --build
-```
-This will build the image and start the server on port `3001`.
+The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions for every release, for `amd64` and `arm64` (64-bit).
 
-#### Standalone Docker Build
+| Tag | Content |
+|-----|---------|
+| `latest` | Newest release |
+| `X.Y` (e.g. `0.8`) | Newest release of this version line |
+| `X.Y.Z` (e.g. `0.8.0`) | Exactly this release |
+
+The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
+
+The images are signed: `gh attestation verify oci://ghcr.io/waringer/eufy-security-webclient:latest --repo waringer/eufy-security-webclient` (GitHub CLI) checks that an image was built by the workflow of this repository.
+
+#### Docker Compose
+Download [docker-compose.yml](docker-compose.yml) to an empty folder and start the server on port `3001`:
 ```sh
-docker build -t eufy-security-webclient .
-docker run -p 3001:3001 \
-  -v ./data:/app/data \
-  eufy-security-webclient
+docker compose up -d
 ```
+Update to the newest release:
+```sh
+docker compose pull
+docker compose up -d
+```
+
+#### Docker Run
+```sh
+docker run -d -p 3001:3001 \
+  -v ./data:/app/data \
+  ghcr.io/waringer/eufy-security-webclient:latest
+```
+
+#### Build the Image Yourself
+In a clone of the repository, comment out `image` and enable `build` in `docker-compose.yml` (otherwise `--build` has no effect), then:
+```sh
+docker compose up -d --build
+```
+Or without Compose: `docker build -t eufy-security-webclient .`
+
+#### Data and First Start
 The `-v ./data:/app/data` volume mount ensures configuration and Eufy authentication data persist across container restarts.
 
 **First-time setup**: Create `data/config.json` to add your Eufy credentials before starting the server or set Environment Variables and change Eufy settings using the web UI.
@@ -335,7 +361,6 @@ All code, comments, and variables are in English. The UI labels and messages are
 - For production deployments, adjust configuration settings for optimal performance and quality
 - ffmpeg is automatically installed in the Docker image
 - Configuration changes made via the web UI are persisted to `data/config.json` and survive restarts
-- **HomeBase S1 Pro (T9000) needs a 64-bit system**: its cameras are reached over WebRTC through the native `node-datachannel` module, which has no build for 32-bit ARM (armv7/armhf) or x86. All other devices work there as before.
 
 ## Troubleshooting
 

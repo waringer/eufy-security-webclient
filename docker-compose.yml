@@ -5,7 +5,8 @@ version: '3.8'
 
 services:
   transcoding-proxy:
-    build: .
+    image: ghcr.io/waringer/eufy-security-webclient:latest
+    # build: .                         # Build from the sources instead (comment out `image` above)
     container_name: eufy-security-webclient
     restart: always
     ports:
