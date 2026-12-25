@@ -26,6 +26,9 @@ function uiInitDebugPanel() {
     document.getElementById('debug-server-filter').addEventListener('change', uiDebugApplyServerFilter);
 
     document.getElementById('debug-p2p-refresh').addEventListener('click', eufyGetP2pStatus);
+
+    document.getElementById('debug-storage-refresh').addEventListener('click', uiDebugLoadStorage);
+    document.getElementById('debug-storage-toggle').addEventListener('click', uiDebugToggleStorage);
 }
 
 // Station serial -> { stationSn, name, path, detail, since } as last reported by the server
@@ -89,6 +92,98 @@ function uiDebugRenderP2pPaths() {
 }
 
 /**
+ * Load and show the usage of the server's data folder and the free space of its disk
+ */
+async function uiDebugLoadStorage() {
+    try {
+        const response = await fetch(transcodeServerUrl + '/disk-usage');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        uiDebugRenderStorage(await response.json());
+    } catch (e) {
+        debugConsoleLog('Loading the disk usage failed:', e);
+        document.getElementById('debug-storage-areas').replaceChildren();
+        uiDebugShowDisk('-', '-', 'Disk usage not available', false);
+    }
+}
+
+/**
+ * Set the texts about the disk
+ * @param {string} used - Size of the data folder
+ * @param {string} free - Free disk space
+ * @param {string} detail - Shown below the detailed table
+ * @param {boolean} low - True to mark the free space as a warning
+ */
+function uiDebugShowDisk(used, free, detail, low) {
+    document.getElementById('debug-storage-used').textContent = used;
+    for (const [id, text] of [['debug-storage-free', free], ['debug-storage-disk', detail]]) {
+        const element = document.getElementById(id);
+        element.textContent = text;
+        element.className = low ? 'low' : '';
+    }
+}
+
+/**
+ * Switch between the short and the detailed storage table
+ */
+function uiDebugToggleStorage() {
+    const details = document.getElementById('debug-storage-details');
+    details.hidden = !details.hidden;
+    document.getElementById('debug-storage-summary').hidden = !details.hidden;
+    document.getElementById('debug-storage-toggle').textContent = details.hidden ? '▾' : '▴';
+}
+
+/**
+ * Render the storage section of the debug tab
+ * @param {Object} usage - { disk: { total, free } | null, areas: [{ name, bytes, files, limit }] }
+ */
+function uiDebugRenderStorage({ disk, areas }) {
+    const total = {
+        name: 'Total',
+        bytes: areas.reduce((sum, area) => sum + area.bytes, 0),
+        files: areas.reduce((sum, area) => sum + area.files, 0),
+        limit: null
+    };
+    const rows = [...areas, total].map(area => {
+        const row = document.createElement('tr');
+        const limit = area.limit ? `${uiDebugBytes(area.limit)} (${Math.round(area.bytes / area.limit * 100)}%)` : '-';
+        row.append(...[area.name, uiDebugBytes(area.bytes), limit, area.files].map(text => {
+            const cell = document.createElement('td');
+            cell.textContent = text;
+            return cell;
+        }));
+        return row;
+    });
+    document.getElementById('debug-storage-areas').replaceChildren(...rows);
+
+    const used = uiDebugBytes(total.bytes);
+    if (!disk) {
+        uiDebugShowDisk(used, '-', 'Free disk space not available', false);
+        return;
+    }
+    // Too little space if the disk is full before the limits take effect
+    const growth = areas.reduce((sum, area) => sum + (area.limit ? Math.max(0, area.limit - area.bytes) : 0), 0);
+    const low = disk.free < growth;
+    const detail = `Disk: ${uiDebugBytes(disk.free)} free of ${uiDebugBytes(disk.total)}` +
+        (low ? ` - not enough, the data folder can still grow by ${uiDebugBytes(growth)} up to its limits` : '');
+    uiDebugShowDisk(used, uiDebugBytes(disk.free), detail, low);
+}
+
+/**
+ * Size as text
+ * @param {number} bytes
+ * @returns {string} e.g. "181.3 MB"
+ */
+function uiDebugBytes(bytes) {
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let unit = 0;
+    while (bytes >= 1024 && unit < units.length - 1) {
+        bytes /= 1024;
+        unit++;
+    }
+    return `${unit === 0 ? bytes : bytes.toFixed(1)}\u00a0${units[unit]}`;
+}
+
+/**
  * Download the server log as file.
  * Fetched as blob instead of navigating to /logs: a navigation makes some browsers (e.g. Firefox)
  * close the WebSocket, even though the response is only an attachment.
@@ -125,7 +220,10 @@ function uiUpdateDebugAvailability() {
  */
 function uiDebugOnViewChange(shown) {
     eufyLogSubscribe(shown);
-    if (shown) eufyGetP2pStatus();
+    if (shown) {
+        eufyGetP2pStatus();
+        uiDebugLoadStorage();
+    }
 }
 
 /**

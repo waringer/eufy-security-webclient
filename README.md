@@ -47,8 +47,11 @@ eufy-security-webclient/
 ├── server/                # Server-side modules
 │   ├── eufy-client.js    # Eufy Security Client integration
 │   ├── eufy-sdk.js       # Loader for the ESM-only eufy-sdk
+│   ├── cache.js          # Size limit of the event cache on disk
 │   ├── events.js         # Event history, thumbnails, detection pictures and recordings of a station
 │   ├── property-meta.js  # Device properties and their description for the web UI
+│   ├── disk-usage.js     # Usage of the data folder and free disk space
+│   ├── ffmpeg-report.js  # Size limited ffmpeg log at log level trace
 │   ├── transcode.js      # FFmpeg transcoding and snapshot extraction
 │   ├── ws-api.js         # WebSocket API server
 │   ├── rest.js           # REST API and HTTP server
@@ -119,7 +122,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
   "HWACCEL": "none",
   "LOG_LEVEL": 2,
   "FFMPEG_LOG_LEVEL": "warning",
-  "SDK_LOG_LEVEL": "off"
+  "SDK_LOG_LEVEL": "off",
+  "CACHE_MAX_MB": 1024
 }
 ```
 
@@ -130,16 +134,17 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | EUFY_CONFIG.username    | (required)             | Your Eufy account email |
 | EUFY_CONFIG.password    | (required)             | Your Eufy account password |
 | EUFY_CONFIG.persistentDir | ./data              | Directory for Eufy client data |
-| EUFY_CONFIG.country     | US                     | Country code (US, DE, UK, etc.) |
+| EUFY_CONFIG.country     | DE                     | Country code (US, DE, UK, etc.) |
 | TRANSCODING_PRESET      | ultrafast              | ffmpeg preset for transcoding |
 | TRANSCODING_CRF         | 23                     | ffmpeg CRF value (quality, 0-51) |
 | VIDEO_SCALE             | 1280:-2                | ffmpeg video scaling |
 | FFMPEG_THREADS          | 4                      | Number of ffmpeg threads |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
 | HWACCEL                 | none                   | Hardware acceleration: `none` (libx264) or `vaapi` (Intel GPU, see below) |
-| LOG_LEVEL               | 2 (or `LOGGINGLEVEL`)  | Server log level (0=error, 1=warn, 2=info, 3=debug, 4=trace; 4 also writes an ffmpeg report file) |
+| LOG_LEVEL               | 2 (or `LOGGINGLEVEL`)  | Server log level (0=error, 1=warn, 2=info, 3=debug, 4=trace; 4 also writes a detailed ffmpeg log to `data/ffmpeg-logs`, at most 50 MB) |
 | FFMPEG_LOG_LEVEL        | warning (or `FFMPEG_MINLOGLEVEL`) | ffmpeg log level (quiet ... trace) |
 | SDK_LOG_LEVEL           | off                    | Eufy SDK log level (off, error, warn, info, debug) |
+| CACHE_MAX_MB            | 1024                   | Size limit of the event cache in MB (100-1000000), see [Event List](#event-list) |
 
 ### Environment Variables
 
@@ -157,6 +162,7 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | FFMPEG_MINLOGLEVEL      | warning                | Initial ffmpeg log level; `FFMPEG_LOG_LEVEL` in the configuration takes precedence |
 | STATIC_DIR              | ./public               | Path to static files |
 | DATA_DIR                | ./data                 | Path for persistent configuration storage |
+| CACHE_MAX_MB            | 1024                   | Size limit of the event cache in MB (100-1000000) |
 | RECORDING_RATE_LIMIT    | 120                    | Requests per minute and client to `/event-video` (`0` = no limit). Behind a reverse proxy all clients share one limit |
 
 You can set these in your `docker-compose.yml`, Docker run command, or as environment variables locally.
@@ -187,8 +193,11 @@ Tested with a Celeron N3150 (Braswell, i965 driver): `VIDEO_SCALE` `1152:-2` (ha
    - Click section headers to expand/collapse property groups
    - Click the pin icon 📌 to keep important sections always visible
    - Pinned sections remain open and are remembered in your browser
+   - "HomeBase Storage" shows usage and health of the internal storage and the drive of a HomeBase 3 (also for the cameras behind it)
 4. Click "Start Video" (next to the "Live" / "Events" switch) to begin streaming
 5. Use the control buttons or keyboard shortcuts for PTZ and presets
+   - **Lens**: a camera that can stream its lenses separately has a lens selection in the toolbar. All viewers of a camera share one stream, so the lens cannot be changed while somebody else is watching
+   - **Calibrate**: calibrates the pan and tilt motors (only shown for cameras that support it, the camera moves)
 6. Click ⚙ to adjust the configuration (Eufy account, transcoding, logging) in real-time (if available)
 7. Use the theme toggle button (🔆/🌙) to switch between light and dark mode
 8. Use the "Live" / "Events" switch in the toolbar to change between the live view and the event list ("Debug" is added in debug mode)
@@ -201,6 +210,7 @@ The ⏻ icon at the right of the header shows the connection to the server (gree
 You can access the transcoded video stream directly without using the web interface:
 - **URL format**: `http://localhost:3001/<SERIAL_NUMBER>.mp4`
 - **Example**: `http://localhost:3001/T8410P11234567890.mp4`
+- **Single lens**: `?view=<lens id>` shows one lens of a multi-lens camera, `?view=all` all of them; without it the client joins the running stream
 
 This allows you to:
 - Open the stream directly in **VLC Media Player** or other media players
@@ -225,11 +235,13 @@ The "Events" view shows the events of the selected camera that are stored on its
 - **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves it as MP4. The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4
 - **Live update**: while the list of today is shown, it reloads in the background when a new event of that camera arrives (several times, because the station completes an event only after its recording has ended)
 
-The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings` (the last 50; H.265 recordings are converted to H.264 so every browser can play them).
+The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings` (H.265 recordings are converted to H.264 so every browser can play them).
+
+The cache is limited to `CACHE_MAX_MB` (default 1 GB): a quarter for the pictures, the rest for the recordings. When a part is full, its oldest files are deleted; they are read from the station again when needed, as long as it still has the event. While a recording is prepared, its temporary files need additional space.
 
 **Note**: The detection details need a station that answers the combined event query of the Eufy app (verified with a HomeBase 3). Other stations show the event list without them. Person, vehicle, pet and sound were checked against the Eufy app; crying and package detections are mapped but not verified.
 
-**Note**: Recordings are available for cameras behind a HomeBase 2 or HomeBase 3, and only for finished events. Recordings a HomeBase 3 keeps on its hard disk are not offered yet, because eufy-sdk cannot fetch them ([eufy-sdk#710](https://github.com/mega-yfue/eufy-sdk/issues/710)).
+**Note**: Recordings are available for cameras behind a HomeBase 2 or HomeBase 3 (internal storage or hard disk), and only for finished events.
 
 ### Notifications
 The web client displays real-time notifications for:
@@ -247,13 +259,14 @@ The browser's native notification system is used.
 **Note**: Keyboard shortcuts only work when PTZ controls are available for the selected device.
 
 ### API Endpoints
-- **GET /health**: Health check endpoint returning server status and configuration
+- **GET /health**: Health check endpoint returning the connection, stream and transcoding status
 - **GET /config**: Get current configuration
 - **POST /config**: Update configuration (JSON body)
 - **GET /:serialNumber.mp4**: Video transcoding stream endpoint (e.g., `/T8410P11234567890.mp4`)
 - **GET /event-thumb/:recordId**: JPEG thumbnail of an event (only for events of a list the server delivered)
 - **GET /event-crop/:pictureId**: JPEG detection picture of an event (only for events of a list the server delivered)
 - **GET /event-video/:recordId**: MP4 recording of an event, with Range support for seeking; `?download=<name>` sends it as file `<name>.mp4` (only for events of a list the server delivered; at most 120 requests per minute and client, see `RECORDING_RATE_LIMIT`)
+- **GET /disk-usage**: Usage of the data folder per area with its limit, and free space of the disk (bytes)
 - **GET /logs**: The last 1000 server log entries as text file
 - **GET /quit**: Gracefully shut down the server
 - **Static files**: All files in `/public` are served at the root path
@@ -264,6 +277,8 @@ The server provides a JSON-based WebSocket API at `ws://localhost:3001/api` for:
 - Camera control commands
 - Event notifications (motion, person, pet, vehicle, sound detection)
 - Event history of a device (`device.get_events`)
+- Storage report of a HomeBase 3 (`station.get_storage`)
+- Calibration of the pan and tilt motors (`device.calibrate`)
 - Server log (`log.subscribe` sends the buffered entries and then every new one, `log.unsubscribe` stops it)
 
 See [server/ws-api.js](server/ws-api.js) and the command handlers in [server/eufy-client.js](server/eufy-client.js) for details.
@@ -272,6 +287,7 @@ See [server/ws-api.js](server/ws-api.js) and the command handlers in [server/euf
 
 ### Debug Mode
 Open the configuration dialog (⚙) and enable "Show debug tab in this browser". The setting is stored per browser. It turns on detailed console logs and adds a "Debug" view next to "Live" / "Events" with:
+- the storage of the server: size and limit of the event cache and the ffmpeg trace log, and the free disk space (red if the disk would be full before the limits take effect); the arrow button shows the details
 - the client log (requests and received data of this web client)
 - the server log (the last 1000 entries, then live), with a level filter and a download (`GET /logs`)
 
@@ -287,8 +303,11 @@ The project follows a modular architecture:
 - **server/eufy-client.js**: Integration with @mega-yfue/eufy-sdk (login incl. captcha/2FA, livestream, events)
 - **server/eufy-sdk.js**: Loads the ESM-only SDK into the CommonJS server
 - **server/events.js**: Event history, thumbnails and detection pictures, read from the station over P2P
+- **server/cache.js**: Keeps the cached event pictures and recordings within the size limit
 - **server/property-meta.js**: Device properties and their description for the generic property display
 - **server/transcode.js**: FFmpeg transcoding engine
+- **server/disk-usage.js**: Usage of the data folder and free disk space for the debug view
+- **server/ffmpeg-report.js**: Detailed ffmpeg log at server log level trace, rotated by size
 - **server/ws-api.js**: WebSocket API server for JSON-based communication
 - **server/rest.js**: REST API and HTTP server with static file serving
 - **server/utils.js**: Configuration management, logging (log levels, log buffer for the web UI, SDK logger)

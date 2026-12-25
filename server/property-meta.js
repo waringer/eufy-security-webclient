@@ -117,6 +117,24 @@ const KNOWN_RAW = {
 // Raw properties that only repeat something shown elsewhere
 const HIDDEN_RAW = new Set(['deviceName']);
 
+// Storage report of a HomeBase 3 (read from the station on request, see buildStorageProperties)
+const STORAGE_GROUP = {
+    id: 'homebase-storage',
+    label: 'HomeBase Storage',
+    properties: [
+        ['$storageInternal', 'Internal Storage'],
+        ['$storageInternalHealth', 'Internal Storage Health'],
+        ['$storageDriveStatus', 'Drive Bay'],
+        ['$storageDrive', 'Drive'],
+        ['$storageDriveType', 'Drive Type'],
+        ['$storageDriveHealth', 'Drive Health'],
+    ].map(([name, label]) => ({ name, label, type: 'text' }))
+};
+const STORAGE_HEALTH = ['Normal', 'Warning', 'Critical', 'Bad'];
+const DRIVE_TYPES = { 1: 'SSD', 2: 'Hard disk', 3: 'eMMC', 4: 'USB drive' };
+const DRIVE_STATUS = ['No drive', 'Ready', 'Formatting', 'Not partitioned', 'Not a eufy drive', 'Not formatted',
+    'Drive of another user', 'Bad', 'Waiting for the network', 'Partitioned', 'Mounting'];
+
 const GROUP_LABELS_EXTRA = {
     network: 'Network',
     status: 'Status',
@@ -164,9 +182,10 @@ function typeOf(value) {
  * Build properties and meta data of a device
  * @param {Device} device - SDK device object
  * @param {Object} [info] - Cloud device info (name, model, sn, stationSn)
+ * @param {boolean} [withStorage] - Add the (still empty) group of the station's storage report
  * @returns {{properties: Object, meta: Object}} Plain values and their description
  */
-function buildDeviceProperties(device, info) {
+function buildDeviceProperties(device, info, withStorage = false) {
     const sdkProperties = device.getProperties() || {};
     const manifest = device.describe();
 
@@ -179,11 +198,12 @@ function buildDeviceProperties(device, info) {
     const groups = [];
     const described = new Set();
 
-    // Static device information
+    // Static device information (the SDK's model name is the plain model code for most devices)
+    const model = (info && info.model) || manifest.model;
     const infoItems = [
         ['$name', 'Name', (info && info.name) || manifest.name],
-        ['$model', 'Model', (info && info.model) || manifest.model],
-        ['$modelName', 'Model Name', manifest.modelName],
+        ['$model', 'Model', model],
+        ['$modelName', 'Model Name', manifest.modelName !== model && manifest.modelName],
         ['$serialNumber', 'Serial Number', device.sn],
         ['$stationSerialNumber', 'Station SN', info && info.stationSn],
     ].filter(([, , value]) => value);
@@ -239,6 +259,8 @@ function buildDeviceProperties(device, info) {
         return rank(a) - rank(b);
     });
 
+    if (withStorage) groups.push(STORAGE_GROUP);
+
     // Everything the SDK reports without describing it (named ones first)
     const other = Object.keys(properties)
         .filter(name => !name.startsWith('$') && !described.has(name) && !HIDDEN_RAW.has(name))
@@ -251,4 +273,33 @@ function buildDeviceProperties(device, info) {
     return { properties, meta: { groups } };
 }
 
-module.exports = { buildDeviceProperties };
+/**
+ * Values of the storage group from a station's storage report. All sizes are shown in GB (10^9 bytes);
+ * the station reports MB for the internal storage and MiB for a drive.
+ * @param {Object} storage - StationStorage of the SDK { internal?, drive?, driveStatus? }
+ * @returns {Object} Property name -> text (parts the station does not report are missing)
+ */
+function buildStorageProperties(storage) {
+    const text = (labels, code) => labels[code] || `Unknown (${code})`;
+    const usage = (used, video, size, bytesPerUnit) => {
+        const gb = (value) => (value * bytesPerUnit / 1e9).toFixed(1);
+        const percent = video > 0 ? ` (${Math.round(used / video * 100)} %)` : '';
+        return `${gb(used)} of ${gb(video)} GB used for recordings${percent}, ${gb(size)} GB in total`;
+    };
+
+    const { internal, drive, driveStatus } = storage;
+    const properties = {};
+    if (internal) {
+        properties.$storageInternal = usage(internal.videoUsedMB, internal.videoSizeMB, internal.sizeMB, 1e6);
+        properties.$storageInternalHealth = text(STORAGE_HEALTH, internal.health);
+    }
+    if (driveStatus !== undefined) properties.$storageDriveStatus = text(DRIVE_STATUS, driveStatus);
+    if (drive) {
+        properties.$storageDrive = usage(drive.videoUsedMiB, drive.videoSizeMiB, drive.sizeMiB, 1048576);
+        properties.$storageDriveType = text(DRIVE_TYPES, drive.type);
+        properties.$storageDriveHealth = text(STORAGE_HEALTH, drive.health);
+    }
+    return properties;
+}
+
+module.exports = { buildDeviceProperties, buildStorageProperties };

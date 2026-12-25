@@ -16,6 +16,8 @@ const path = require('path');
 const utils = require('./utils');
 const eufy = require('./eufy-client');
 const transcode = require('./transcode');
+const cache = require('./cache');
+const diskUsage = require('./disk-usage');
 const wsApi = require('./ws-api');
 
 // Directory for static files (HTML, CSS, JS)
@@ -23,6 +25,7 @@ const STATIC_DIR = process.env.STATIC_DIR || path.join(require.main.path, 'publi
 
 const app = express();
 const PORT = 3001;
+const STREAM_START_TIMEOUT_MS = 30000;   // longer than the SDK's own live start deadline (25 s), which reports the reason
 
 // Currently active streaming device (only one device can stream at a time)
 let currentDevice = null;
@@ -176,6 +179,28 @@ function initRestServer() {
             });
         }
 
+        // Lens of a multi-lens camera: absent = join the running stream (or all lenses), 'all' or a lens id
+        let view;
+        if (req.query.view !== undefined) {
+            view = req.query.view === 'all' ? null : Number(req.query.view);
+            if (view !== null && !eufy.getLensViews(requestedDevice).includes(view)) {
+                return res.status(400).json({
+                    error: 'Invalid view',
+                    message: 'The camera has no such lens'
+                });
+            }
+
+            // One transcoder for all clients: a client cannot take the lens away from the others
+            if (utils.getActiveStreamClients().size > 0 && eufy.isOtherViewStreaming(requestedDevice, view)) {
+                return res.status(409).json({
+                    error: 'Other lens streaming',
+                    message: 'Another client is watching a different lens of this camera',
+                    currentDevice: currentDevice,
+                    requestedDevice: requestedDevice
+                });
+            }
+        }
+
         utils.log(`👁️ New stream client for ${requestedDevice} (${utils.getActiveStreamClients().size + 1} active)`, 'info');
 
         // Set HTTP headers optimized for live fMP4 streaming
@@ -193,7 +218,7 @@ function initRestServer() {
         }
 
         // Initialize Eufy stream and transcoding for this device
-        eufy.startStreamForDevice(requestedDevice);
+        eufy.startStreamForDevice(requestedDevice, view);
         transcode.currentDevice = requestedDevice;
 
         // Create client stream object to track this connection
@@ -256,13 +281,14 @@ function initRestServer() {
             }
         }, 100);
 
-        // Timeout after 10 seconds if stream doesn't start
-        setTimeout(() => {
+        // End the response if the stream does not start (the headers are already sent, so no error status)
+        const startTimeout = setTimeout(() => {
             clearInterval(waitForStream);
-            if (!res.headersSent) {
-                res.status(503).send('Stream not ready');
+            if (!clientStream.hasReceivedInit && !res.writableEnded) {
+                utils.log(`❌ No video of ${requestedDevice} within ${STREAM_START_TIMEOUT_MS / 1000}s, closing the stream client`, 'warn');
+                res.end();
             }
-        }, 10000);
+        }, STREAM_START_TIMEOUT_MS);
 
         /**
          * Handle client disconnection
@@ -270,6 +296,7 @@ function initRestServer() {
          */
         req.on('close', () => {
             clearInterval(waitForStream);
+            clearTimeout(startTimeout);
 
             // Cleanup stream listener to prevent memory leaks
             const outputStream = transcode.getOutputStream;
@@ -334,7 +361,7 @@ function initRestServer() {
 
         // Whitelist of allowed configuration keys for security
         const allowedKeys = ['EUFY_CONFIG', 'TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
-            'HWACCEL', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL'];
+            'HWACCEL', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
         // Log levels and hardware acceleration must be one of the known values
         const validValues = {
             HWACCEL: ['none', 'vaapi'],
@@ -344,6 +371,10 @@ function initRestServer() {
         };
         if ('LOG_LEVEL' in newConfig) newConfig.LOG_LEVEL = parseInt(newConfig.LOG_LEVEL, 10);
         const invalid = Object.keys(validValues).filter(key => key in newConfig && !validValues[key].includes(newConfig[key]));
+        if ('CACHE_MAX_MB' in newConfig) {
+            newConfig.CACHE_MAX_MB = utils.parseCacheLimit(newConfig.CACHE_MAX_MB, null);
+            if (newConfig.CACHE_MAX_MB === null) invalid.push('CACHE_MAX_MB');
+        }
         if (invalid.length > 0) {
             return res.status(400).json({
                 success: false,
@@ -395,6 +426,9 @@ function initRestServer() {
             // Server and SDK log level apply at once, no restart needed
             utils.applyLogConfig(CONFIG);
 
+            // A smaller event cache is cleaned up at once
+            if (updatedFields.includes('CACHE_MAX_MB')) cache.applyConfig(CONFIG);
+
             if (needsTranscodeRestart) {
                 utils.log('🔄 Restarting transcoding due to config changes', 'debug');
                 transcode.stopTranscoding();
@@ -440,6 +474,21 @@ function initRestServer() {
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Disposition', 'attachment; filename="eufy-server.log"');
         res.send(text + '\n');
+    });
+
+    /**
+     * Disk Usage Endpoint
+     * Route: GET /disk-usage
+     * Returns the usage of the data directory and the free space of its disk (bytes)
+     */
+    app.get('/disk-usage', async (req, res) => {
+        try {
+            res.set('Cache-Control', 'no-store');
+            res.json(await diskUsage.getDiskUsage());
+        } catch (error) {
+            utils.log(`❌ Disk usage: ${error.message}`, 'warn');
+            res.status(500).json({ error: 'Disk usage not available' });
+        }
     });
 
     /**

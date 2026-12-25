@@ -178,6 +178,7 @@ h1 img {
     background: var(--bg-tertiary);
     border-bottom: 1px solid var(--border-dark);
     display: flex;
+    flex-wrap: wrap;
     gap: 1rem;
     align-items: center;
     min-height: 4em;
@@ -187,13 +188,15 @@ h1 img {
     width: 50px;
 }
 
-.preset-btn.error {
+.preset-btn.error,
+#toolbar-calibrate.error {
     color: var(--text-alert);
 }
 
 #toolbar-text {
-    right: 1em;
-    position: absolute;
+    order: 1;
+    margin-left: auto;
+    white-space: nowrap;
 }
 
 /* ========== Device Info & Picture ========== */
@@ -425,19 +428,15 @@ h1 img {
     padding: 1rem 1.5rem;
 }
 
-/* P2P path of the stations, above both logs */
-.debug-p2p {
-    grid-column: 1 / -1;
-}
-
-#debug-p2p-table {
+/* P2P path of the stations and storage of the server, above the logs */
+.debug-table {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.85rem;
 }
 
-#debug-p2p-table th,
-#debug-p2p-table td {
+.debug-table th,
+.debug-table td {
     text-align: left;
     padding: 0.25em 0.75em 0.25em 0;
     border-bottom: 1px solid var(--border-light);
@@ -457,6 +456,15 @@ h1 img {
 
 #debug-p2p-table .p2p-closed {
     color: var(--text-tertiary);
+}
+
+#debug-storage-disk {
+    margin-top: 0.5em;
+    font-size: 0.85rem;
+}
+
+#debug-storage .low {
+    color: var(--text-alert);
 }
 
 .debug-log {
@@ -811,11 +819,14 @@ span.false {
 .main-content:not([data-view="events"]) #events-panel,
 .main-content:not([data-view="debug"]) #debug-panel,
 .main-content:not([data-view="live"]) #toolbar-presets,
+.main-content:not([data-view="live"]) #toolbar-lens,
+.main-content:not([data-view="live"]) #toolbar-calibrate,
 .main-content:not([data-view="live"]) #device-video-btn {
     display: none;
 }
 
-#toolbar-presets {
+#toolbar-presets,
+#toolbar-lens {
     display: flex;
     align-items: center;
     gap: 0.5rem;

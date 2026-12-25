@@ -63,10 +63,28 @@
                             <h3>P2P connections</h3>
                             <button id="debug-p2p-refresh" title="Reload">&#10227;</button>
                         </div>
-                        <table id="debug-p2p-table">
+                        <table id="debug-p2p-table" class="debug-table">
                             <thead><tr><th>Station</th><th>Path</th><th>Since</th><th>Detail</th></tr></thead>
                             <tbody><tr><td colspan="4">No P2P session yet</td></tr></tbody>
                         </table>
+                    </section>
+                    <section id="debug-storage">
+                        <div class="debug-log-header">
+                            <h3>Server storage</h3>
+                            <button id="debug-storage-toggle" title="Show / hide details">&#9662;</button>
+                            <button id="debug-storage-refresh" title="Reload">&#10227;</button>
+                        </div>
+                        <table id="debug-storage-summary" class="debug-table">
+                            <thead><tr><th>Used</th><th>Free</th></tr></thead>
+                            <tbody><tr><td id="debug-storage-used">-</td><td id="debug-storage-free">-</td></tr></tbody>
+                        </table>
+                        <div id="debug-storage-details" hidden>
+                            <table class="debug-table">
+                                <thead><tr><th>Data folder</th><th>Used</th><th>Limit</th><th>Files</th></tr></thead>
+                                <tbody id="debug-storage-areas"></tbody>
+                            </table>
+                            <div id="debug-storage-disk"></div>
+                        </div>
                     </section>
                     <section class="debug-log">
                         <div class="debug-log-header">
@@ -169,6 +187,13 @@
                         <option value="none">none (software)</option>
                         <option value="vaapi">VAAPI (Intel GPU)</option>
                     </select>
+                </div>
+
+                <h3>Storage</h3>
+                <div class="config-field">
+                    <label for="config-cache-max-mb">Event Cache Limit (MB):</label>
+                    <input type="number" id="config-cache-max-mb" min="100" max="1000000" step="1" placeholder="1024"
+                        title="Event pictures and recordings on the server; the oldest are deleted first">
                 </div>
 
                 <h3>Debugging</h3>

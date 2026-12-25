@@ -16,6 +16,7 @@ const path = require('path');
 const eventEmitter = require('events');
 
 const utils = require('./utils');
+const ffmpegReport = require('./ffmpeg-report');
 
 const ev = new eventEmitter();
 
@@ -187,14 +188,17 @@ function startTranscoding() {
         '-threads', CONFIG.FFMPEG_THREADS, // Encoding threads
     ];
 
+    // Server log level trace: ffmpeg writes debug output, which goes to the size limited report file
+    const consoleLevel = CONFIG.FFMPEG_LOG_LEVEL || 'warning';
+    const report = utils.logLevel >= 4 ? ffmpegReport.createReport(consoleLevel) : null;
+
     /**
      * FFmpeg Arguments
      * Configured for low-latency live streaming with fMP4 output
      */
     const ffmpegArgs = [
-        // Logging level from the configuration; with server log level trace ffmpeg also writes a report file
-        '-loglevel', CONFIG.FFMPEG_LOG_LEVEL || 'warning',
-        ...(utils.logLevel >= 4 ? ['-report'] : []),
+        // Logging level from the configuration, or the more detailed one of the report
+        '-loglevel', report ? report.loglevel : consoleLevel,
 
         // Video input configuration (pipe:0 = stdin)
         ...(useVaapi ? vaapiInputArgs : []),
@@ -236,6 +240,8 @@ function startTranscoding() {
 
         'pipe:1'                           // Output to stdout
     ];
+
+    if (report) report.start(ffmpegArgs);
 
     // Spawn FFmpeg process with 4 file descriptors
     // stdio[0] = stdin (video), stdio[1] = stdout (output), stdio[2] = stderr, stdio[3] = audio
@@ -329,16 +335,23 @@ function startTranscoding() {
 
     /**
      * FFmpeg Error Output Handler
-     * Logs FFmpeg stderr (what ffmpeg prints is limited by FFMPEG_LOG_LEVEL); progress lines only at debug level
+     * Logs FFmpeg stderr (limited by FFMPEG_LOG_LEVEL); progress lines only at debug level
      */
+    const logLine = (line) => {
+        let text = line.trim();
+        if (text && report) text = report.line(text);
+        if (!text) return;
+        const isProgress = text.includes('frame=') || text.includes('speed=');
+        utils.log(`ffmpeg: ${text}`, isProgress ? 'debug' : 'info');
+    };
+    let partialLine = '';   // a chunk can end within a line
+    ffmpegProcess.stderr.setEncoding('utf8');
     ffmpegProcess.stderr.on('data', (data) => {
-        for (const line of data.toString().split(/[\r\n]+/)) {
-            const text = line.trim();
-            if (!text) continue;
-            const isProgress = text.includes('frame=') || text.includes('speed=');
-            utils.log(`ffmpeg: ${text}`, isProgress ? 'debug' : 'info');
-        }
+        const lines = (partialLine + data).split(/[\r\n]+/);
+        partialLine = lines.pop();
+        lines.forEach(logLine);
     });
+    ffmpegProcess.stderr.on('end', () => logLine(partialLine));
 
     /**
      * FFmpeg Error Handler

@@ -277,6 +277,10 @@ function eufyParseResultMessage(message) {
                 uiUpdateDeviceInfoTable(props, message.result.meta);
                 uiShowPicture(props.picture);
 
+                // The storage report is read from the station, its values follow when it answered
+                if (message.result.meta && message.result.meta.groups.some(group => group.id === 'homebase-storage')) {
+                    eufyStationGetStorage(message.result.serialNumber);
+                }
             }
 
             // Hide binary data from debug log to prevent flooding.
@@ -308,7 +312,10 @@ function eufyParseResultMessage(message) {
                 if (Array.isArray(message.result.commands)) {
                     // Show/hide UI controls based on device capabilities
                     uiShowVideoButton(message.result.commands.includes('deviceStartLivestream'));
-                    uiUpdateDeviceToolBar(message.result.commands.includes('devicePresetPosition'), message.result.presets);
+                    uiUpdateDeviceToolBar(message.result.commands.includes('devicePresetPosition'), message.result.presets, {
+                        views: message.result.views,
+                        calibrate: message.result.commands.includes('deviceCalibrate')
+                    });
                     uiShowPanTiltControls(message.result.commands.includes('devicePanAndTilt'));
                 }
             }
@@ -320,6 +327,14 @@ function eufyParseResultMessage(message) {
 
             uiDebugLog(`Properties for station ${message.result.serialNumber}:`);
             uiDebugLog(JSON.stringify(message.result, null, 2));
+            break;
+
+        case 'station.get_storage':  // Storage report of the HomeBase
+            if (!message.success) {
+                uiDebugLog(`Storage report not available: ${message.errorCode}`);
+            } else if (message.result.serialNumber === uiGetDeviceSn()) {
+                uiUpdateDeviceProperties(message.result.properties);
+            }
             break;
 
         case 'station.database_query_latest_info':  // Database query result
@@ -338,6 +353,13 @@ function eufyParseResultMessage(message) {
                 uiChangePositionPresetError(message.errorCode || 'Unknown error');
                 uiDebugLog(`Error sending preset position command. Error: ${message.errorCode}`);
             }
+            break;
+
+        case 'device.calibrate':  // Pan/tilt calibration result
+            if (message.result && message.result.serialNumber === uiGetDeviceSn()) {
+                uiCalibrateResult(message.success ? null : message.errorCode || 'Unknown error');
+            }
+            uiDebugLog(message.success ? 'Calibration command sent successfully.' : `Calibration failed: ${message.errorCode}`);
             break;
 
         case 'device.pan_and_tilt':  // Pan/tilt command result
@@ -458,7 +480,7 @@ function eufyParseEventMessage(message) {
 
         case 'livestream start failed':  // Live stream did not start (reason from the SDK)
             uiDebugLog(`Livestream start failed for ${message.event.serialNumber}: ${message.event.message}` +
-                (message.event.reason ? ` (${message.event.reason}, ${message.event.stage}, ${message.event.attempts} attempts)` : ''));
+                (message.event.reason ? ` (${message.event.reason}, ${message.event.stage})` : ''));
             if (message.event.serialNumber === uiGetDeviceSn()) videoOnStartFailed(message.event.message);
             break;
 
@@ -566,6 +588,18 @@ function eufyStationGetProperties(stationSn) {
 }
 
 /**
+ * Requests the storage report of the HomeBase a device belongs to.
+ * @param {string} deviceSn - Serial number of the HomeBase or of a device behind it
+ */
+function eufyStationGetStorage(deviceSn) {
+    wsSend(JSON.stringify({
+        messageId: 'station.get_storage',
+        command: 'station.get_storage',
+        serialNumber: deviceSn
+    }));
+}
+
+/**
  * Requests the latest info from the station database.
  * @param {string} stationSn - The serial number of the station.
  */
@@ -653,6 +687,19 @@ function eufyPresetPosition(deviceSn, presetNumber) {
         position: presetNumber
     }));
     uiDebugLog(`Sent preset position ${presetNumber} command to device ${deviceSn}.`);
+}
+
+/**
+ * Calibrate the pan and tilt motors of a PTZ camera
+ * @param {string} deviceSn - Device serial number
+ */
+function eufyCalibrate(deviceSn) {
+    wsSend(JSON.stringify({
+        messageId: 'device.calibrate',
+        command: 'device.calibrate',
+        serialNumber: deviceSn
+    }));
+    uiDebugLog(`Sent calibration command to device ${deviceSn}.`);
 }
 
 /**

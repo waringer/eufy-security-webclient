@@ -18,6 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const utils = require('./utils');
 const transcode = require('./transcode');
+const cache = require('./cache');
 
 const CMD_DATABASE_QUERY_BY_DATE = 10006;
 const CMD_DATABASE_QUERY_COMBINATION_WITH_AI = 10011;
@@ -30,26 +31,27 @@ const MAX_LOOKBACK_DAYS = 7;
 const REQUEST_DEADLINE_MS = 60000;      // a whole event list request, waiting in the station queue included
 const STALE_SESSION_TIMEOUTS = 2;       // unanswered database queries in a row after which the session is dropped
 const RECORDING_DEADLINE_MS = 180000;   // a whole recording download, waiting in the station queue included
-const MAX_CACHED_RECORDINGS = 50;       // MP4 files kept in the recording cache (oldest are deleted)
+const STORAGE_TIMEOUT_MS = 15000;       // storage report of a HomeBase 3
+const STORAGE_CACHE_MS = 60000;         // how long a storage report is reused
+const STORAGE_STATION_MODEL = 'T8030';  // the only station with a storage report (HomeBase 3)
 
 // detection_type bits of a crop picture row. Person (face / body), vehicle, pet and sound were compared with the app,
 // crying and package are taken from bropat/eufy-security-client (FilterDetectType) and are not verified.
 const DETECTION_BITS = [[1, 'person'], [2, 'person'], [4, 'vehicle'], [8, 'pet'], [128, 'sound'], [256, 'crying'], [512, 'package'], [1024, 'package']];
 
-const THUMB_DIR = path.join(utils.dataDir, 'event-thumbs');
-const CROP_DIR = path.join(utils.dataDir, 'event-crops');
+const { THUMB_DIR, CROP_DIR, RECORDING_DIR } = cache;   // size limited by the cache module
 const PICTURE_DIR = path.join(utils.dataDir, 'event-pictures');
-const RECORDING_DIR = path.join(utils.dataDir, 'event-recordings');
 
 let ctx = null;                       // { getClient(), getDevice(sn), getInfo(sn), listDeviceSerials() }
 const queues = new Map();             // station serial -> promise chain (one P2P request at a time)
 const queued = new Map();             // station serial -> number of requests queued or running
 const timeoutsInRow = new Map();      // station serial -> unanswered database queries in a row
 const refreshes = new Map();          // device serial -> running refreshLatestEventPicture()
-const eventIndex = new Map();         // recordId -> { stationSn, deviceSn, thumbPath, storagePath, cipherId }
+const eventIndex = new Map();         // recordId -> { stationSn, deviceSn, thumbPath, storagePath, cipherId, cipherUserId }
 const cropIndex = new Map();          // pictureId -> { stationSn, deviceSn, cropPath }
 const lastRecordByDevice = new Map(); // device serial -> record id of the last picture taken from the station
 const downloads = new Map();          // recordId -> running recording download
+const storageReports = new Map();     // station serial -> { time, report: Promise<StationStorage> }
 
 /**
  * Initialize with accessors of the Eufy client module
@@ -146,6 +148,18 @@ function stationOf(deviceSn) {
 }
 
 /**
+ * Admin user id of a station from the cloud device records: the station's own, else the one of the device behind it
+ */
+function adminUserIdOf(stationSn, deviceSn) {
+    for (const sn of [stationSn, deviceSn]) {
+        const info = ctx.getInfo(sn);
+        const id = info && info.raw && info.raw.member && info.raw.member.admin_user_id;
+        if (id) return id;
+    }
+    return undefined;
+}
+
+/**
  * Station of a device and the P2P session to it (opened on demand). Called inside the station's queue,
  * so a session closed by an earlier request is not used.
  * @param {string} deviceSn - Device serial number
@@ -167,8 +181,8 @@ async function getStationSession(deviceSn, deadline) {
     const session = client.getP2pSessions().get(stationSn);
     if (!session) throw new Error(`no P2P session for station ${stationSn}`);
 
-    // The station refuses table queries without its admin user id (same lookup getStationFaces uses)
-    const accountId = client.adminUserIdOf(stationSn);
+    // The station refuses table queries without its admin user id
+    const accountId = adminUserIdOf(stationSn, deviceSn);
     if (!accountId) throw new Error(`no admin_user_id on record for station ${stationSn}`);
 
     return { session, accountId, stationSn };
@@ -343,7 +357,8 @@ async function getEvents(deviceSn, date) {
                 deviceSn: row.device_sn,
                 thumbPath: row.thumb_path,
                 storagePath: row.storage_path,
-                cipherId: Number(row.cipher_id) || 0
+                cipherId: Number(row.cipher_id) || 0,
+                cipherUserId: row.account ? String(row.account) : undefined
             });
             const eventCrops = crops.filter(crop => crop.record_id === row.record_id);
             eventCrops.forEach(crop => cropIndex.set(String(crop.picture_id), { stationSn, deviceSn: row.device_sn, cropPath: crop.crop_path }));
@@ -357,7 +372,7 @@ async function getEvents(deviceSn, date) {
                 ...describeDetections(eventCrops, persons),
                 size: row.folder_size,
                 hasThumbnail: !!row.thumb_path,
-                hasRecording: canDownload && isRecordingSupported(row.storage_path),
+                hasRecording: canDownload && !!row.storage_path,
                 cipherId: row.cipher_id,
                 storagePath: row.storage_path
             };
@@ -435,8 +450,16 @@ async function getCachedImage(dir, id, entry) {
     if (!entry || !entry.imagePath) return null;
 
     const data = await fetchImage(entry.deviceSn, entry.stationSn, entry.imagePath);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, data);
+    const tmpFile = `${file}.tmp`;
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(tmpFile, data);
+        fs.renameSync(tmpFile, file);   // never keep a half written file (disk full)
+        cache.added('images', data.length);
+    } catch (error) {
+        utils.log(`⚠️ Caching the image ${file} failed: ${error.message}`, 'warn');   // the image itself is there
+        try { fs.rmSync(tmpFile, { force: true }); } catch (e) { /* removed at the next start */ }
+    }
     return data;
 }
 
@@ -511,16 +534,6 @@ async function recordingCamera(deviceSn) {
 }
 
 /**
- * Whether the SDK can fetch the recording at this station path.
- * Workaround: the SDK always requests /zx/emmcdata/..., so recordings a HomeBase 3 keeps on its hard disk
- * (/zx/hdd_dataN/...) end in no-data. Remove once mega-yfue/eufy-sdk#710 is fixed.
- * @param {string} storagePath - storage_path of the event row
- */
-function isRecordingSupported(storagePath) {
-    return !!storagePath && !/\/hdd_data\d*\//.test(storagePath);
-}
-
-/**
  * Recording of an event as MP4 file, cached on disk. Only event ids from a list this server delivered
  * (or already cached) are served: the station path never comes from the client.
  * @param {string} recordId - Record id
@@ -533,7 +546,7 @@ function getRecording(recordId) {
     if (fs.existsSync(file)) return Promise.resolve(file);
 
     const entry = eventIndex.get(id);
-    if (!entry || !isRecordingSupported(entry.storagePath)) return Promise.resolve(null);
+    if (!entry || !entry.storagePath) return Promise.resolve(null);
 
     const running = downloads.get(id);
     if (running) return running;
@@ -553,6 +566,9 @@ async function downloadRecording(id, entry, file) {
     // Recording name: file name without folder and extension; a HomeBase 2 cipher id above 24 bits resolves via its low byte
     const recording = path.posix.parse(entry.storagePath).name;
     const cipherId = entry.cipherId > 0xffffff ? entry.cipherId & 0xff : entry.cipherId;
+    // A HomeBase 3 stores on its internal storage or on a drive (/zx/hdd_dataN/...), only the row's path tells which.
+    // A HomeBase 2 refuses a request with a path.
+    const storagePath = entry.storagePath.startsWith('/zx/') ? entry.storagePath : undefined;
     const deadline = Date.now() + RECORDING_DEADLINE_MS;
 
     utils.log(`🎞️ Downloading recording ${recording} of ${entry.deviceSn}`, 'debug');
@@ -561,6 +577,8 @@ async function downloadRecording(id, entry, file) {
         enqueue(entry.stationSn, () => camera.downloadRecording({
             recording,
             cipherId,
+            cipherUserId: entry.cipherUserId,
+            storagePath,
             signal: AbortSignal.timeout(Math.max(1, deadline - Date.now()))
         }), deadline),
         deadline, `station ${entry.stationSn} busy, no recording within ${RECORDING_DEADLINE_MS / 1000}s`);
@@ -583,23 +601,47 @@ async function downloadRecording(id, entry, file) {
         }
     }
 
-    pruneRecordings();
+    cache.added('recordings', fs.statSync(file).size);
     return file;
 }
 
 /**
- * Keep the recording cache at MAX_CACHED_RECORDINGS files (oldest first out)
+ * Whether the station of a device has a storage report (HomeBase 3)
+ * @param {string} deviceSn - Serial number of the station or of a device behind it
  */
-function pruneRecordings() {
-    try {
-        const files = fs.readdirSync(RECORDING_DIR)
-            .filter(name => /^\d+\.mp4$/.test(name))
-            .map(name => ({ file: path.join(RECORDING_DIR, name), mtime: fs.statSync(path.join(RECORDING_DIR, name)).mtimeMs }))
-            .sort((a, b) => b.mtime - a.mtime);
-        files.slice(MAX_CACHED_RECORDINGS).forEach(({ file }) => fs.rmSync(file, { force: true }));
-    } catch (error) {
-        utils.log(`Cleaning the recording cache failed: ${error.message}`, 'debug');
-    }
+function hasStorageReport(deviceSn) {
+    const info = ctx.getInfo(stationOf(deviceSn));
+    return !!info && info.model === STORAGE_STATION_MODEL;
 }
 
-module.exports = { init, getEvents, getThumbnail, getCropPicture, getRecording, refreshLatestEventPicture };
+/**
+ * Storage report of a device's station (internal storage and drive), reused for STORAGE_CACHE_MS
+ * @param {string} deviceSn - Serial number of the station or of a device behind it
+ * @returns {Promise<Object>} StationStorage of the SDK { internal?, drive?, driveStatus? }
+ */
+function getStorage(deviceSn) {
+    if (!hasStorageReport(deviceSn)) return Promise.reject(new Error('not supported'));
+    const stationSn = stationOf(deviceSn);
+
+    const cached = storageReports.get(stationSn);
+    if (cached && Date.now() - cached.time < STORAGE_CACHE_MS) return cached.report;
+
+    const deadline = Date.now() + REQUEST_DEADLINE_MS;
+    const report = withDeadline(
+        enqueue(stationSn, async () => {
+            const client = ctx.getClient();
+            if (!client) throw new Error('not connected');
+            return client.readStationStorage(stationSn, {
+                timeoutMs: STORAGE_TIMEOUT_MS,
+                signal: AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+            });
+        }, deadline),
+        deadline, `station ${stationSn} busy, no storage report within ${REQUEST_DEADLINE_MS / 1000}s`);
+
+    const entry = { time: Date.now(), report };
+    storageReports.set(stationSn, entry);
+    report.catch(() => { if (storageReports.get(stationSn) === entry) storageReports.delete(stationSn); });
+    return report;
+}
+
+module.exports = { init, hasStorageReport, getStorage, getEvents, getThumbnail, getCropPicture, getRecording, refreshLatestEventPicture };

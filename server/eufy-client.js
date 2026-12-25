@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const utils = require('./utils');
 const { loadSdk, getSdkVersion } = require('./eufy-sdk');
-const { buildDeviceProperties } = require('./property-meta');
+const { buildDeviceProperties, buildStorageProperties } = require('./property-meta');
 const events = require('./events');
 
 const transcode = require('./transcode');
@@ -30,6 +30,8 @@ let loginState = { status: 'idle' };        // Login progress: idle | captcha | 
 let wsEvnentHandlersRegistered = false;     // Flag to prevent duplicate handler registration
 let currentStreamingSN = null;              // Serial number of currently streaming device
 let activeStream = null;                    // Live stream consumer of the current device
+let currentView = null;                     // Lens id of the current stream, null = all lenses
+let streamStart = 0;                        // Counts stream starts and stops, a start that was overtaken is dropped
 const stations = new Set();                 // Serial numbers of discovered stations
 const devices = new Map();                  // Serial number -> Device (strong refs, the SDK only holds them weakly)
 const p2pPaths = new Map();                 // Station serial -> { path: direct|relay|closed|timeout, detail, since }
@@ -196,7 +198,7 @@ function registerClientEvents(client) {
         if (timeout) setP2pPath(timeout[1], 'timeout', timeout[2] || '');
     });
 
-    client.on('p2pClose', (stationSn) => setP2pPath(stationSn, 'closed'));
+    client.on('p2pClose', (stationSn, reason) => setP2pPath(stationSn, 'closed', reason || ''));
 
     client.on('sessionExpired', (error) => {
         utils.log('❌ Eufy session expired: ' + (error && error.message ? error.message : error), 'error');
@@ -248,7 +250,7 @@ function trackP2pPath(severity, message) {
  * Store and announce the P2P path of a station
  * @param {string} stationSn - Station serial number
  * @param {string} path - direct | relay | closed | timeout
- * @param {string} [detail] - Extra information (relay progress of a timeout)
+ * @param {string} [detail] - Extra information (relay progress of a timeout, reason of a close)
  */
 function setP2pPath(stationSn, path, detail = '') {
     const entry = { path, detail, since: Date.now() };
@@ -566,12 +568,35 @@ function handleDeviceEvent(e) {
 }
 
 /**
+ * Lenses of a camera a live stream can show alone
+ * @param {string} serialNumber - Device serial number
+ * @returns {number[]} Lens ids, empty if the camera has only one lens or does not report them
+ */
+function getLensViews(serialNumber) {
+    const device = devices.get(serialNumber);
+    const camera = device && device.camera && device.camera();
+    const views = camera && camera.live && typeof camera.views === 'function' ? camera.views() : null;
+    return Array.isArray(views) && views.length > 1 ? views : [];
+}
+
+/**
+ * Whether a device is streaming (or starting) with another lens than the given one
+ * @param {string} serialNumber - Device serial number
+ * @param {number|null} view - Lens id, null = all lenses
+ * @returns {boolean} True if the running stream shows something else
+ */
+function isOtherViewStreaming(serialNumber, view) {
+    return currentStreamingSN === serialNumber && currentView !== view;
+}
+
+/**
  * Start Stream for Device
  * Initiates livestream for specified device serial number
  * Checks connection status and prevents duplicate streams
  * @param {string} serialNumber - Device serial number to start streaming
+ * @param {number|null} [view] - Lens id, null = all lenses, undefined = whatever is streaming (else all lenses)
  */
-async function startStreamForDevice(serialNumber) {
+async function startStreamForDevice(serialNumber, view) {
     // Verify Eufy client is connected
     if (!isConnected()) {
         currentStreamingSN = null;
@@ -579,30 +604,42 @@ async function startStreamForDevice(serialNumber) {
         return;
     }
 
-    // Already streaming this device
-    if (activeStream && currentStreamingSN === serialNumber) {
-        utils.log(`ℹ️ Livestream for device ${serialNumber} is already active.`, 'warn');
-        return;
+    // Already streaming (or starting) this device
+    if (currentStreamingSN === serialNumber) {
+        if (view === undefined || view === currentView) {
+            utils.log(`ℹ️ Livestream for device ${serialNumber} is already active.`, 'warn');
+            return;
+        }
+        // Other lens: the picture changes, so the transcoder has to start over as well
+        utils.log(`🔀 Switching the lens of ${serialNumber}`, 'debug');
+        transcode.stopTranscoding();
     }
 
     // Only one stream at a time (single transcoder)
     if (activeStream) stopActiveStream();
-    currentStreamingSN = null;
-
-    utils.log(`📲 Starting livestream for device: ${serialNumber}`, 'debug');
-    const device = devices.get(serialNumber) || await eufyClient.getDevice(serialNumber);
-    const camera = device.camera && device.camera();
-    if (!camera || !camera.live) {
-        failStreamStart(serialNumber, 'This device has no live stream.');
-        return;
-    }
-
     currentStreamingSN = serialNumber;
+    currentView = view === undefined ? null : view;
+    const start = ++streamStart;
+
+    utils.log(`📲 Starting livestream for device: ${serialNumber}${currentView === null ? '' : ` (lens ${currentView})`}`, 'debug');
     let stream;
     try {
-        stream = await camera.live();
+        const device = devices.get(serialNumber) || await eufyClient.getDevice(serialNumber);
+        const camera = device.camera && device.camera();
+        if (start !== streamStart) return;
+        if (!camera || !camera.live) {
+            failStreamStart(serialNumber, 'This device has no live stream.');
+            return;
+        }
+        stream = await camera.live(currentView === null ? {} : { view: currentView });
     } catch (error) {
-        failStreamStart(serialNumber, describeStreamStartError(error), error);
+        if (start === streamStart) failStreamStart(serialNumber, describeStreamStartError(error), error);
+        return;
+    }
+    if (start !== streamStart) {
+        // Stopped or replaced while it was starting
+        stream.on('error', () => { });
+        stream.stop();
         return;
     }
     activeStream = stream;
@@ -616,6 +653,8 @@ async function startStreamForDevice(serialNumber) {
 
     stream.on('video', (frame) => {
         utils.log(`📹 Video frame received - Size: ${frame.data.length} bytes`, 'trace');
+        // The exit of a previous ffmpeg resets the device name the snapshots are saved under
+        transcode.currentDevice = serialNumber;
         transcode.handleVideoData(frame.data, {
             videoCodec: frame.codec === 'h264' ? 'H264' : 'HEVC',
             videoFPS: 0,    // not reported by the SDK
@@ -673,7 +712,7 @@ async function startStreamForDevice(serialNumber) {
 
 /**
  * Readable reason of a failed live stream start
- * @param {Error} error - LiveStreamStartError (reason, stage, timeoutMs, attempts), CameraDisabledError or any error
+ * @param {Error} error - LiveStreamStartError (reason, stage, timeoutMs), CameraDisabledError or any error
  * @returns {string} Message for the web UI
  */
 function describeStreamStartError(error) {
@@ -700,10 +739,10 @@ function describeStreamStartError(error) {
  */
 function failStreamStart(serialNumber, message, error) {
     const details = error && error.name === 'LiveStreamStartError'
-        ? { reason: error.reason, stage: error.stage, attempts: error.attempts, timeoutMs: error.timeoutMs }
+        ? { reason: error.reason, stage: error.stage, timeoutMs: error.timeoutMs }
         : {};
     utils.log(`❌ Livestream for ${serialNumber} did not start: ${message}` +
-        (error ? ` (${error.name}${details.reason ? ` ${details.reason}/${details.stage}, ${details.attempts} attempts` : `: ${error.message}`})` : ''), 'error');
+        (error ? ` (${error.name}${details.reason ? ` ${details.reason}/${details.stage}` : `: ${error.message}`})` : ''), 'error');
 
     if (currentStreamingSN === serialNumber) currentStreamingSN = null;
     broadcastSystemEvent('livestream start failed', { serialNumber, message, ...details });
@@ -720,6 +759,7 @@ function failStreamStart(serialNumber, message, error) {
 function stopActiveStream() {
     const stream = activeStream;
     activeStream = null;
+    streamStart++;   // also drops a start that is still waiting for the camera
     if (stream) {
         try {
             stream.stop();
@@ -735,7 +775,7 @@ function stopActiveStream() {
  * @param {string} serialNumber - Device serial number to stop streaming
  */
 async function stopStreamForDevice(serialNumber) {
-    if (!activeStream || currentStreamingSN !== serialNumber) {
+    if (currentStreamingSN !== serialNumber) {
         utils.log(`ℹ️ Livestream for device ${serialNumber} is not active, no stop required.`, 'warn');
         return;
     }
@@ -832,6 +872,21 @@ function registerWebSocketHandlers() {
         };
     });
 
+    /**
+     * station.get_storage Command
+     * Storage report of the HomeBase 3 a device belongs to (values of the 'HomeBase Storage' property group)
+     */
+    wsApi.registerMessageHandler('station.get_storage', async (message) => {
+        const serialNumber = message.serialNumber;
+        try {
+            const properties = buildStorageProperties(await events.getStorage(serialNumber));
+            return { type: 'result', messageId: 'station.get_storage', success: true, result: { serialNumber, properties } };
+        } catch (error) {
+            utils.log(`❌ Failed to read the storage report for ${serialNumber}: ${error.message}`, 'warn');
+            return { type: 'result', messageId: 'station.get_storage', success: false, errorCode: error.message, result: { serialNumber } };
+        }
+    });
+
     // Not supported by the SDK yet - answer so the UI does not wait
     ['station.download_image', 'station.database_query_latest_info'].forEach(command => {
         wsApi.registerMessageHandler(command, async () => ({
@@ -852,7 +907,7 @@ function registerWebSocketHandlers() {
 
         const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
         // Plain values under SDK names plus the SDK's description of them (labels, units, enum texts)
-        const { properties, meta } = buildDeviceProperties(device, deviceInfo.get(device.sn));
+        const { properties, meta } = buildDeviceProperties(device, deviceInfo.get(device.sn), events.hasStorageReport(device.sn));
 
         // Latest event thumbnail retained by the SDK (replaces the old 'picture' property)
         const picture = await getStoredPicture(device);
@@ -921,6 +976,7 @@ function registerWebSocketHandlers() {
         let presets = null;
         if (device.has && device.has('ptz')) {
             commands.push('devicePanAndTilt', 'devicePresetPosition');
+            if (typeof device.ptz().calibrate === 'function') commands.push('deviceCalibrate');
             presets = await getStoredPresets(device);
         }
 
@@ -931,7 +987,8 @@ function registerWebSocketHandlers() {
             result: {
                 serialNumber: device.sn,
                 commands: commands,
-                presets: presets
+                presets: presets,
+                views: getLensViews(device.sn)
             }
         };
     });
@@ -969,6 +1026,25 @@ function registerWebSocketHandlers() {
                 async: true
             }
         };
+    });
+
+    /**
+     * device.calibrate Command
+     * Calibrates the pan and tilt motors of a PTZ camera
+     */
+    wsApi.registerMessageHandler('device.calibrate', async (message, ws) => {
+        if (!isConnected()) { ws.close(); }
+
+        try {
+            const device = devices.get(message.serialNumber) || await eufyClient.getDevice(message.serialNumber);
+            const ptz = device.ptz && device.ptz();
+            if (!ptz || typeof ptz.calibrate !== 'function') throw new Error('not supported');
+            await ptz.calibrate();
+            return { type: 'result', messageId: 'device.calibrate', success: true, result: { serialNumber: message.serialNumber } };
+        } catch (error) {
+            utils.log(`❌ Error calibrating device ${message.serialNumber}: ${error.message}`, 'error');
+            return { type: 'result', messageId: 'device.calibrate', success: false, errorCode: error.message, result: { serialNumber: message.serialNumber } };
+        }
     });
 
     /**
@@ -1145,6 +1221,8 @@ module.exports = {
     getLoginState,
     setCaptcha,
     setVerifyCode,
+    getLensViews,
+    isOtherViewStreaming,
     startStreamForDevice,
     stopStreamForDevice,
     getEventThumbnail: (recordId) => events.getThumbnail(recordId),

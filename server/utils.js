@@ -30,6 +30,11 @@ const SDK_LOG_LEVELS = ['off', 'error', 'warn', 'info', 'debug'];
 // ffmpeg -loglevel values
 const FFMPEG_LOG_LEVELS = ['quiet', 'panic', 'fatal', 'error', 'warning', 'info', 'verbose', 'debug', 'trace'];
 
+// Size limit of the event cache in MB
+const DEFAULT_CACHE_MAX_MB = 1024;
+const MIN_CACHE_MAX_MB = 100;
+const MAX_CACHE_MAX_MB = 1000000;
+
 // Current levels; start with the environment, replaced by the configuration below
 let logLevel = parseLogLevel(process.env.LOGGINGLEVEL, 2);
 let sdkLogLevel = 'off';
@@ -60,6 +65,7 @@ const DEFAULT_CONFIG = {
     LOG_LEVEL: parseLogLevel(process.env.LOGGINGLEVEL, 2),                           // Server log level (0-4)
     FFMPEG_LOG_LEVEL: process.env.FFMPEG_MINLOGLEVEL || 'warning',                   // ffmpeg log level
     SDK_LOG_LEVEL: 'off',                                                            // Eufy SDK log level
+    CACHE_MAX_MB: parseCacheLimit(process.env.CACHE_MAX_MB, DEFAULT_CACHE_MAX_MB),   // Size limit of the event cache (MB)
 };
 
 // Set of currently active streaming HTTP clients
@@ -191,6 +197,17 @@ function clearActiveStreamClients() {
 function parseLogLevel(value, fallback) {
     const level = parseInt(value, 10);
     return Number.isInteger(level) && level >= 0 && level < LOG_LEVELS.length ? level : fallback;
+}
+
+/**
+ * Parse Cache Limit
+ * @param {*} value - Size limit of the event cache in MB (number or string)
+ * @param {*} fallback - Returned when value is not a whole number within the allowed range
+ * @returns {*} Limit in MB or the fallback
+ */
+function parseCacheLimit(value, fallback) {
+    const limit = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN;
+    return Number.isInteger(limit) && limit >= MIN_CACHE_MAX_MB && limit <= MAX_CACHE_MAX_MB ? limit : fallback;
 }
 
 /**
@@ -418,6 +435,8 @@ module.exports = {
     // Configuration management
     loadConfig,
     saveConfig,
+    parseCacheLimit,
+    DEFAULT_CACHE_MAX_MB,
 
     // Snapshot and hash management
     loadSnapshotFromDisk,

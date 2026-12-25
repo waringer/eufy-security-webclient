@@ -28,6 +28,9 @@ let fetchController = null;         // AbortController for fetch cancellation
 let isStreaming = false;            // True if stream is active
 let reconnectTimeout = null;        // Timeout handle for reconnection attempts
 let connectionCheckInterval = null; // Interval handle for connection health checks
+let streamStartTime = 0;            // When the stream was requested (ms)
+
+const VIDEO_START_TIMEOUT_MS = 35000;   // Time for the first picture (the server gives up after 30 s and tells why)
 
 // ============================================================================
 // Status and Error Handlers
@@ -102,8 +105,9 @@ function videoUpdateButtons(streaming) {
  * 
  * @param {string} server - Transcode server base URL
  * @param {string} deviceSerial - Device serial number (alphanumeric)
+ * @param {string} [view] - Lens of a multi-lens camera ('all' or a lens id)
  */
-function videoStartStream(server, deviceSerial) {
+function videoStartStream(server, deviceSerial, view) {
     video = document.getElementById('device-video-video');
 
     // Handle video element errors (decoder failures, format issues, etc.)
@@ -135,6 +139,7 @@ function videoStartStream(server, deviceSerial) {
 
     videoSetStatus('Connecting...', 'connecting');
     isStreaming = true;
+    streamStartTime = Date.now();
     videoUpdateButtons(true);
 
     // Initialize Media Source Extensions (MSE)
@@ -162,7 +167,7 @@ function videoStartStream(server, deviceSerial) {
             video.playbackRate = 1.0;
 
             videoSetStatus('Stream running', 'connected');
-            videoFetchStream(server, deviceSerial);
+            videoFetchStream(server, deviceSerial, view);
         } catch (e) {
             videoSetStatus('Error: ' + e.message, 'disconnected');
             videoShowError('SourceBuffer error: ' + e.message);
@@ -192,14 +197,15 @@ function videoStartStream(server, deviceSerial) {
  * 
  * @param {string} server - Transcode server base URL
  * @param {string} deviceSerial - Device serial number
+ * @param {string} [view] - Lens of a multi-lens camera ('all' or a lens id)
  */
-async function videoFetchStream(server, deviceSerial) {
+async function videoFetchStream(server, deviceSerial, view) {
     fetchController = new AbortController();
     let lastDataTime = Date.now();
 
     try {
         // Fetch fMP4 stream with abort signal for cancellation
-        const response = await fetch(`${server}/${deviceSerial}.mp4`, {
+        const response = await fetch(`${server}/${deviceSerial}.mp4${view ? `?view=${encodeURIComponent(view)}` : ''}`, {
             signal: fetchController.signal
         });
 
@@ -208,7 +214,9 @@ async function videoFetchStream(server, deviceSerial) {
             if (response.status === 409) {
                 // Device is already streaming to another client
                 const errorData = await response.json();
-                throw new Error(`Another device is already streaming: ${errorData.currentDevice}`);
+                throw new Error(errorData.currentDevice === deviceSerial
+                    ? errorData.message
+                    : `Another device is already streaming: ${errorData.currentDevice}`);
             } else if (response.status === 400) {
                 // Invalid device serial number
                 const errorData = await response.json();
@@ -321,7 +329,8 @@ async function videoFetchStream(server, deviceSerial) {
 function videoStartConnectionCheck() {
     connectionCheckInterval = setInterval(() => {
         // Check if video element has no data (readyState 0 = HAVE_NOTHING)
-        if (isStreaming && video.readyState === 0) {
+        // (a camera may take a while to deliver its first picture)
+        if (isStreaming && video.readyState === 0 && Date.now() - streamStartTime >= VIDEO_START_TIMEOUT_MS) {
             debugConsoleLog('Video no data received - connection lost');
             videoSetStatus('Connection lost', 'disconnected');
             videoShowError('Connection to server lost');

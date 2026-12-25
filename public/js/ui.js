@@ -103,7 +103,7 @@ function uiInit() {
         if (videoBtn.className === 'connect') {
             // Start video stream
             uiUpdateDeviceVideo();
-            videoStartStream(transcodeServerUrl, document.getElementById('device-select').value);
+            videoStartStream(transcodeServerUrl, document.getElementById('device-select').value, uiGetLensView());
         } else {
             // Stop video stream
             videoStopStream();
@@ -784,13 +784,17 @@ function uiShowVideoButton(show) {
  * The buttons are the presets stored on the camera ([{ id, isDefault }]); if the camera did not report them
  * the global presetButtons count is used
  * @param {boolean} showPresets - True to show controls, false to hide
+ * @param {Object[]|null} [presets] - Presets stored on the camera
+ * @param {Object} [options] - { views: lens ids that can be shown alone, calibrate: the camera can calibrate its motors }
  */
-function uiUpdateDeviceToolBar(showPresets, presets) {
+function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = false } = {}) {
     const toolbarContainer = document.getElementById('device-toolbar');
 
     // Switch between live view / picture and event list comes first, the video button (static element, keeps its state) next to it
     const videoBtn = document.getElementById('device-video-btn');
     toolbarContainer.replaceChildren(uiCreateViewSwitch(), videoBtn);
+
+    if (views && views.length > 1) toolbarContainer.appendChild(uiCreateLensSelect(views));
 
     if (showPresets) {
         // Presets only make sense for the live view, they are hidden in the event list
@@ -831,6 +835,8 @@ function uiUpdateDeviceToolBar(showPresets, presets) {
         }
     }
 
+    if (calibrate) toolbarContainer.appendChild(uiCreateCalibrateButton());
+
     const toolbarText = document.createElement('span');
     toolbarText.id = 'toolbar-text';
     toolbarText.textContent = null;
@@ -849,6 +855,84 @@ function uiUpdateDeviceToolBar(showPresets, presets) {
     wifi.appendChild(wifiBars);
 
     uiUpdateWifiBars();
+}
+
+const lensViews = new Map();    // Device serial -> selected lens ('all' or a lens id)
+
+/**
+ * Lens selected for the current device
+ * @returns {string|undefined} 'all' or a lens id, undefined if the camera offers no choice
+ */
+function uiGetLensView() {
+    const select = document.getElementById('toolbar-lens-select');
+    return select ? select.value : undefined;
+}
+
+/**
+ * Lens selection of a multi-lens camera; a running video restarts with the selected lens
+ * @param {number[]} views - Lens ids
+ * @returns {HTMLElement} Label with the selection
+ */
+function uiCreateLensSelect(views) {
+    const label = document.createElement('label');
+    label.id = 'toolbar-lens';
+    label.textContent = 'Lens:';
+
+    const select = document.createElement('select');
+    select.id = 'toolbar-lens-select';
+    select.add(new Option('All', 'all'));
+    views.forEach((id, index) => select.add(new Option(String(index + 1), String(id))));
+
+    const known = lensViews.get(uiGetDeviceSn());
+    if (known && Array.from(select.options).some(option => option.value === known)) select.value = known;
+
+    select.addEventListener('change', () => {
+        const deviceSn = uiGetDeviceSn();
+        lensViews.set(deviceSn, select.value);
+        if (!isStreaming) return;
+
+        // Give the server a moment to notice that this client left the old stream
+        const view = select.value;
+        videoStopStream();
+        select.disabled = true;
+        setTimeout(() => {
+            select.disabled = false;
+            if (uiGetDeviceSn() === deviceSn && !isStreaming) videoStartStream(transcodeServerUrl, deviceSn, view);
+        }, 1000);
+    });
+
+    label.appendChild(select);
+    return label;
+}
+
+/**
+ * Button that calibrates the pan and tilt motors (asks first, the camera moves through its whole range)
+ * @returns {HTMLElement} Button
+ */
+function uiCreateCalibrateButton() {
+    const btn = document.createElement('button');
+    btn.id = 'toolbar-calibrate';
+    btn.textContent = 'Calibrate';
+    btn.title = 'Calibrate the pan and tilt motors';
+    btn.addEventListener('click', () => {
+        const deviceSn = uiGetDeviceSn();
+        if (!deviceSn || !confirm('Calibrate the pan and tilt motors? The camera moves while it calibrates.')) return;
+        btn.disabled = true;
+        eufyCalibrate(deviceSn);
+    });
+    return btn;
+}
+
+/**
+ * Result of a calibration command
+ * @param {string|null} errorMessage - Error message, or null for success
+ */
+function uiCalibrateResult(errorMessage) {
+    const btn = document.getElementById('toolbar-calibrate');
+    if (!btn) return;
+    btn.disabled = false;
+    btn.classList.toggle('error', !!errorMessage);
+    btn.title = errorMessage ? `Calibration failed: ${errorMessage}` : 'Calibrate the pan and tilt motors';
 }
 
 /**
@@ -904,6 +988,7 @@ function uiGetDeviceSn() {
  * - FFmpeg CRF quality (0-51, lower = better quality)
  * - FFmpeg thread count
  * - Short keyframe intervals (for lower latency)
+ * - Size limit of the event cache on the server
  * 
  * @param {Object} config - Current configuration object
  */
@@ -924,6 +1009,7 @@ function uiOpenConfigModal(config) {
     document.getElementById('config-ffmpeg-threads').value = config.FFMPEG_THREADS || '';
     document.getElementById('config-short-keyframes').checked = config.FFMPEG_SHORT_KEYFRAMES || false;
     document.getElementById('config-hwaccel').value = config.HWACCEL || 'none';
+    document.getElementById('config-cache-max-mb').value = config.CACHE_MAX_MB ?? '';
     document.getElementById('config-debug-mode').checked = debugMode;
     document.getElementById('config-log-level').value = String(config.LOG_LEVEL ?? 2);
     document.getElementById('config-ffmpeg-log-level').value = config.FFMPEG_LOG_LEVEL || 'warning';
@@ -989,6 +1075,7 @@ function uiOpenConfigModal(config) {
             FFMPEG_THREADS: document.getElementById('config-ffmpeg-threads').value,
             FFMPEG_SHORT_KEYFRAMES: document.getElementById('config-short-keyframes').checked,
             HWACCEL: document.getElementById('config-hwaccel').value,
+            CACHE_MAX_MB: document.getElementById('config-cache-max-mb').value,
             LOG_LEVEL: parseInt(document.getElementById('config-log-level').value, 10),
             FFMPEG_LOG_LEVEL: document.getElementById('config-ffmpeg-log-level').value,
             SDK_LOG_LEVEL: document.getElementById('config-sdk-log-level').value
