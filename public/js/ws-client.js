@@ -284,6 +284,8 @@ function eufyParseResultMessage(message) {
                 if (stationSn)
                     eufyStationGetProperties(stationSn);
 
+                uiOverviewSetStations(message.result.state.stationCameras || {});
+
                 // Populate device dropdown with discovered devices
                 uiMakeDeviceList(message.result.state.devices || [], message.result.state.deviceNames || {});
             } else {
@@ -368,6 +370,10 @@ function eufyParseResultMessage(message) {
 
             uiDebugLog(`Properties for station ${message.result.serialNumber}:`);
             uiDebugLog(JSON.stringify(message.result, null, 2));
+            break;
+
+        case 'station.get_cameras':  // Cameras of the station overview
+            uiOverviewShow(message);
             break;
 
         case 'station.get_storage':  // Storage report of the HomeBase
@@ -457,10 +463,12 @@ function eufyParseEventMessage(message) {
         case 'property changed':  // Device/station property update
             switch (message.event.source) {
                 case 'device':
+                    uiOverviewOnProperty(message.event.serialNumber, message.event.name, message.event.value);
                     switch (message.event.name) {
                         case 'picture':  // Device thumbnail updated
                             if (message.event.serialNumber === uiGetDeviceSn())
                                 uiUpdateDevicePicture(message.event.value);
+                            uiOverviewOnPicture(message.event.serialNumber);
                             uiEventsOnLiveEvent(message.event.serialNumber);   // a new event picture means a new event
                             break;
                         case 'wifiRssi':  // WiFi signal strength (dBm)
@@ -529,8 +537,16 @@ function eufyParseEventMessage(message) {
             if (message.event.serialNumber === uiGetDeviceSn()) videoOnStartFailed(message.event.message);
             break;
 
+        case 'stream_time_limit':  // The server has ended the live stream after LIVE_MAX_MINUTES
+            if (message.event.serialNumber === uiGetDeviceSn()) videoOnTimeLimit(message.event.minutes);
+            break;
+
         case 'p2p path':  // A station's P2P session connected (direct / relay), closed or timed out
             uiDebugUpdateP2pPath(message.event);
+            break;
+
+        case 'picture time':  // The time of a camera's event picture is known now
+            uiOverviewOnPicture(message.event.serialNumber);
             break;
 
         case 'recording progress':  // Server fetches or converts the recording of an event
@@ -634,6 +650,18 @@ function eufyStationGetProperties(stationSn) {
         serialNumber: stationSn
     }));
     uiDebugLog(`Requested properties for station ${stationSn}.`);
+}
+
+/**
+ * Requests the cameras of a station for its overview.
+ * @param {string} stationSn - The serial number of the station.
+ */
+function eufyStationGetCameras(stationSn) {
+    wsSend(JSON.stringify({
+        messageId: 'station.get_cameras',
+        command: 'station.get_cameras',
+        serialNumber: stationSn
+    }));
 }
 
 /**

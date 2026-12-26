@@ -49,7 +49,7 @@ const DETECTION_BITS = [[1, 'person'], [2, 'person'], [4, 'vehicle'], [8, 'pet']
 const { THUMB_DIR, CROP_DIR, RECORDING_DIR } = cache;   // size limited by the cache module
 const PICTURE_DIR = path.join(utils.dataDir, 'event-pictures');
 
-let ctx = null;                       // { getClient(), getDevice(sn), getInfo(sn), listDeviceSerials(), onRecordingProgress(progress) }
+let ctx = null;                       // { getClient(), getDevice(sn), getInfo(sn), listDeviceSerials(), getStationCameras(sn), onRecordingProgress(progress), onPictureTime(sn) }
 const queues = new Map();             // station serial -> promise chain (one P2P request at a time)
 const queued = new Map();             // station serial -> number of requests queued or running
 const timeoutsInRow = new Map();      // station serial -> unanswered database queries in a row
@@ -62,7 +62,7 @@ const storageReports = new Map();     // station serial -> { time, report: Promi
 
 /**
  * Initialize with accessors of the Eufy client module
- * @param {Object} context - { getClient, getDevice, getInfo, listDeviceSerials, onRecordingProgress }
+ * @param {Object} context - { getClient, getDevice, getInfo, listDeviceSerials, getStationCameras, onRecordingProgress, onPictureTime }
  */
 function init(context) {
     ctx = context;
@@ -335,7 +335,7 @@ function describeDetections(crops, persons) {
 
 /**
  * Events of one day
- * @param {string} deviceSn - Device serial number (events of this device only)
+ * @param {string} deviceSn - Device serial number (events of this device only), or a station (events of all its cameras)
  * @param {string} [date] - "YYYYMMDD", default today
  * @returns {Promise<Array>} Events, newest first
  */
@@ -345,19 +345,21 @@ async function getEvents(deviceSn, date) {
 
     const deadline = Date.now() + REQUEST_DEADLINE_MS;
     const stationSn = stationOf(deviceSn);
+    const serials = ctx.getStationCameras(deviceSn) || [deviceSn];
 
     const { rows, crops, persons } = await withDeadline(
         enqueue(stationSn, async () => {
-            const { session, accountId } = await getStationSession(deviceSn, deadline);
-            return queryDay(session, accountId, stationSn, deviceSn, day);
+            const { session, accountId } = await getStationSession(serials[0], deadline);
+            return queryDay(session, accountId, stationSn, serials[0], day);
         }, deadline),
         deadline, `station ${stationSn} busy, no event list within ${REQUEST_DEADLINE_MS / 1000}s`);
     if (rows.length >= MAX_EVENTS_PER_DAY) utils.log(`⚠️ Event list of ${day} may be truncated (${rows.length} events)`, 'warn');
 
-    const canDownload = !!(await recordingCamera(deviceSn));
+    const downloadable = new Set();   // cameras the SDK offers the recording download for
+    for (const sn of serials) if (await recordingCamera(sn)) downloadable.add(sn);
 
     const events = rows
-        .filter(row => row.device_sn === deviceSn && String(row.start_time).slice(0, 10).replace(/-/g, '') === day)
+        .filter(row => serials.includes(row.device_sn) && String(row.start_time).slice(0, 10).replace(/-/g, '') === day)
         .map(row => {
             const durationSec = Math.max(0, Math.round((new Date(row.end_time) - new Date(row.start_time)) / 1000));
             eventIndex.set(String(row.record_id), {
@@ -381,7 +383,7 @@ async function getEvents(deviceSn, date) {
                 ...describeDetections(eventCrops, persons),
                 size: row.folder_size,
                 hasThumbnail: !!row.thumb_path,
-                hasRecording: canDownload && !!row.storage_path,
+                hasRecording: downloadable.has(row.device_sn) && !!row.storage_path,
                 cipherId: row.cipher_id,
                 storagePath: row.storage_path
             };
@@ -518,6 +520,11 @@ async function lookUpLatestEventPicture(deviceSn) {
     if (!data) return null;
 
     lastRecordByDevice.set(deviceSn, event.recordId);
+    const hash = utils.generateChecksum(data);
+    if (event.start && utils.loadPictureEventStart(deviceSn, hash) !== event.start) {
+        utils.savePictureEventStart(deviceSn, hash, event.start);
+        ctx.onPictureTime(deviceSn);
+    }
 
     // Same image as already stored (e.g. first look after a restart): nothing new to tell the UI
     const file = path.join(PICTURE_DIR, `${deviceSn}.jpg`);

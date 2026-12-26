@@ -51,6 +51,10 @@ const DEFAULT_CACHE_MAX_MB = 1024;
 const MIN_CACHE_MAX_MB = 100;
 const MAX_CACHE_MAX_MB = 1000000;
 
+// Time limit of a live stream in minutes (0 = no limit)
+const DEFAULT_LIVE_MAX_MINUTES = 15;
+const MAX_LIVE_MAX_MINUTES = 1440;
+
 // Current levels; start with the environment, replaced by the configuration below
 let logLevel = parseLogLevel(process.env.LOGGINGLEVEL, 2);
 let sdkLogLevel = 'off';
@@ -76,6 +80,7 @@ const DEFAULT_CONFIG = {
     VIDEO_SCALE: process.env.VIDEO_SCALE || '1280:-2',                // Video resolution scaling
     FFMPEG_THREADS: process.env.FFMPEG_THREADS || '4',                // Number of encoding threads
     FFMPEG_SHORT_KEYFRAMES: process.env.FFMPEG_SHORT_KEYFRAMES === 'true' || false,  // Use shorter GOP
+    LIVE_MAX_MINUTES: parseLiveLimit(process.env.LIVE_MAX_MINUTES, DEFAULT_LIVE_MAX_MINUTES),  // Time limit of a live stream (0 = none)
     HWACCEL: process.env.HWACCEL || 'none',                                          // Hardware acceleration ('none' | 'vaapi')
     HWACCEL_DEVICE: process.env.HWACCEL_DEVICE || '/dev/dri/renderD128',             // VAAPI render device
     RECORDING_HWACCEL: process.env.RECORDING_HWACCEL || 'none',                      // The same for the conversion of event recordings
@@ -251,6 +256,18 @@ function parseLogLevel(value, fallback) {
 function parseCacheLimit(value, fallback) {
     const limit = typeof value === 'string' || typeof value === 'number' ? Number(value) : NaN;
     return Number.isInteger(limit) && limit >= MIN_CACHE_MAX_MB && limit <= MAX_CACHE_MAX_MB ? limit : fallback;
+}
+
+/**
+ * Parse Live Limit
+ * @param {*} value - Time limit of a live stream in minutes (number or string), 0 = no limit
+ * @param {*} fallback - Returned when value is not a whole number within the allowed range
+ * @returns {*} Limit in minutes or the fallback
+ */
+function parseLiveLimit(value, fallback) {
+    // An empty text must not become 0, which removes the limit
+    const limit = /^\d+$/.test(String(value).trim()) ? Number(value) : NaN;
+    return limit <= MAX_LIVE_MAX_MINUTES ? limit : fallback;
 }
 
 /**
@@ -445,6 +462,39 @@ function loadPictureHash(deviceSN) {
 }
 
 /**
+ * Save Picture Event Start
+ * Remembers when the event of a picture started; valid only for the picture with this hash
+ * @param {string} deviceSN - Device serial number
+ * @param {string} hash - MD5 hash of the picture
+ * @param {string} start - Start as reported by the station (its local time, without time zone)
+ */
+function savePictureEventStart(deviceSN, hash, start) {
+    try {
+        const hashes = fs.existsSync(PICTURE_HASH_FILE) ? JSON.parse(fs.readFileSync(PICTURE_HASH_FILE, 'utf8')) : {};
+        hashes[deviceSN] = { ...hashes[deviceSN], eventStart: start, eventStartHash: hash };
+        fs.writeFileSync(PICTURE_HASH_FILE, JSON.stringify(hashes, null, 2), 'utf8');
+    } catch (err) {
+        log(`⚠️ Failed to save the event time of ${deviceSN}: ${err.message}`, 'warn');
+    }
+}
+
+/**
+ * Load Picture Event Start
+ * @param {string} deviceSN - Device serial number
+ * @param {string} hash - MD5 hash of the picture
+ * @returns {string|null} Start of the picture's event (local time of the station), null if unknown
+ */
+function loadPictureEventStart(deviceSN, hash) {
+    try {
+        const entry = fs.existsSync(PICTURE_HASH_FILE) && JSON.parse(fs.readFileSync(PICTURE_HASH_FILE, 'utf8'))[deviceSN];
+        return entry && entry.eventStartHash === hash && entry.eventStart ? entry.eventStart : null;
+    } catch (err) {
+        log(`⚠️ Failed to load the event time of ${deviceSN}: ${err.message}`, 'warn');
+        return null;
+    }
+}
+
+/**
  * Save Snapshot Datetime
  * Records the timestamp when a snapshot was taken
  * Preserves existing hash and datetime fields
@@ -509,12 +559,16 @@ module.exports = {
     parseCacheLimit,
     parseTranscodingValue,
     DEFAULT_CACHE_MAX_MB,
+    parseLiveLimit,
+    DEFAULT_LIVE_MAX_MINUTES,
 
     // Snapshot and hash management
     loadSnapshotFromDisk,
     generateChecksum,
     savePictureHash,
     loadPictureHash,
+    savePictureEventStart,
+    loadPictureEventStart,
     saveSnapshotDatetime,
     loadSnapshotDatetime,
 

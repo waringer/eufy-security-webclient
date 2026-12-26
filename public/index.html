@@ -16,6 +16,7 @@
     <script src="js/ui-deviceproperties.js"></script>
     <script src="js/ws-client.js"></script>
     <script src="js/ui-events.js"></script>
+    <script src="js/ui-overview.js"></script>
     <script src="js/ui-debug.js"></script>
     <script src="js/video.js"></script>
 </head>
@@ -51,6 +52,7 @@
             </div>
             <div id="device-content">
                 <div id="device-picture"></div>
+                <div id="station-overview" hidden></div>
                 <div id="events-panel">
                     <div id="events-nav">
                         <button id="events-prev7" title="7 days back">&#8249;&#8249; 7</button>
@@ -268,6 +270,16 @@
                             <div class="config-control">
                                 <input id="config-ffmpeg-threads" type="number" class="config-short" min="0" max="64" step="1" aria-describedby="config-ffmpeg-threads-hint config-ffmpeg-threads-error">
                                 <p class="config-error" id="config-ffmpeg-threads-error" hidden></p>
+                            </div>
+                        </div>
+                        <div class="config-field" data-field="LIVE_MAX_MINUTES">
+                            <div class="config-label">
+                                <label for="config-live-max-minutes">Time limit (minutes)</label>
+                                <p class="config-hint" id="config-live-max-minutes-hint">Ends a live video that was left open. 0 is no limit and can drain a battery camera. Applies to the next video.</p>
+                            </div>
+                            <div class="config-control">
+                                <input id="config-live-max-minutes" type="number" class="config-short" min="0" max="1440" step="1" aria-describedby="config-live-max-minutes-hint config-live-max-minutes-error">
+                                <p class="config-error" id="config-live-max-minutes-error" hidden></p>
                             </div>
                         </div>
                         <div class="config-field" data-field="FFMPEG_SHORT_KEYFRAMES">

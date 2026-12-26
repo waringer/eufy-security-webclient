@@ -33,6 +33,65 @@ const MAX_STREAM_BACKLOG_BYTES = 16 * 1024 * 1024;   // unsent video per client;
 // Currently active streaming device (only one device can stream at a time)
 let currentDevice = null;
 
+const STREAM_STOP_DELAY_MS = 5000;      // time for a quick reconnect after the last viewer has left
+const DEVICE_RELEASE_DELAY_MS = 2000;   // additional time until another device can be streamed
+let streamStopTimer = null;
+let deviceReleaseTimer = null;
+let streamLimitTimer = null;            // LIVE_MAX_MINUTES, shared by all viewers of the stream
+
+/**
+ * Keep the stream and its device: somebody is watching (again)
+ */
+function cancelStreamStop() {
+    clearTimeout(streamStopTimer);
+    clearTimeout(deviceReleaseTimer);
+}
+
+/**
+ * Stop the stream and release the device a little later, unless a new viewer comes first
+ * @param {string} serialNumber - Device that has lost its last viewer
+ */
+function scheduleStreamStop(serialNumber) {
+    cancelStreamStop();
+    streamStopTimer = setTimeout(() => {
+        stopStreaming(serialNumber);
+        deviceReleaseTimer = setTimeout(() => {
+            utils.log(`📹 Device released: ${currentDevice}`, 'info');
+            currentDevice = null;
+        }, DEVICE_RELEASE_DELAY_MS);
+    }, STREAM_STOP_DELAY_MS);
+}
+
+function stopStreaming(serialNumber) {
+    clearTimeout(streamLimitTimer);
+    streamLimitTimer = null;
+    eufy.stopStreamForDevice(serialNumber);
+    transcode.stopTranscoding();
+}
+
+/**
+ * Start the time limit of a stream. Further viewers and quick reconnects do not extend it.
+ * @param {string} serialNumber - Streaming device
+ */
+function startStreamLimit(serialNumber) {
+    if (streamLimitTimer) return;
+    const minutes = utils.parseLiveLimit(utils.loadConfig().LIVE_MAX_MINUTES, utils.DEFAULT_LIVE_MAX_MINUTES);
+    if (minutes === 0) return;
+
+    streamLimitTimer = setTimeout(() => {
+        utils.log(`⏱️ Livestream of ${serialNumber} reached the limit of ${minutes} min`, 'info');
+        // Tell the web clients first, otherwise they reconnect when the stream ends
+        wsApi.wsBroadcast({ type: 'event', event: { source: 'system', event: 'stream_time_limit', serialNumber, minutes } });
+
+        const clients = [...utils.getActiveStreamClients()];
+        stopStreaming(serialNumber);
+        // Without a running transcoder nobody has ended the responses. Their close event releases the device.
+        for (const { response } of clients) {
+            if (!response.writableEnded) response.end();
+        }
+    }, minutes * 60000);
+}
+
 /**
  * Initialize REST API Server
  * Sets up all HTTP endpoints, middleware, and WebSocket integration
@@ -79,6 +138,31 @@ function initRestServer() {
         } catch (error) {
             utils.log(`❌ Event thumbnail ${recordId}: ${error.message}`, 'warn');
             res.status(502).send('Thumbnail not available');
+        }
+    });
+
+    /**
+     * Device Picture Endpoint
+     * Route: GET /device-picture/:serialNumber
+     *
+     * Current JPEG of a camera: its latest event picture or video snapshot, whichever is newer.
+     */
+    app.get('/device-picture/:serialNumber', async (req, res) => {
+        const serialNumber = req.params.serialNumber;
+        if (!/^[A-Z0-9]+$/i.test(serialNumber)) {
+            return res.status(400).send('Invalid serial number');
+        }
+
+        try {
+            const jpeg = await eufy.getDevicePicture(serialNumber);
+            if (!jpeg) return res.status(404).send('No picture');
+
+            res.set('Content-Type', 'image/jpeg');
+            res.set('Cache-Control', 'private, no-cache');   // the picture changes, the ETag saves the transfer
+            res.send(jpeg);
+        } catch (error) {
+            utils.log(`❌ Picture of ${serialNumber}: ${error.message}`, 'warn');
+            res.status(500).send('Picture not available');
         }
     });
 
@@ -218,7 +302,11 @@ function initRestServer() {
             utils.log(`📹 Device set: ${currentDevice}`, 'info');
         }
 
+        cancelStreamStop();
+        startStreamLimit(requestedDevice);
+
         // Initialize Eufy stream and transcoding for this device
+        // (before the client is registered: switching the lens ends all registered clients)
         eufy.startStreamForDevice(requestedDevice, view);
         transcode.currentDevice = requestedDevice;
 
@@ -324,23 +412,7 @@ function initRestServer() {
             utils.log(`👁️ Stream client lost (${utils.getActiveStreamClients().size} active)`, 'info');
 
             // Stop streaming if all clients have disconnected (with grace period)
-            if (utils.getActiveStreamClients().size === 0) {
-                // Wait 5 seconds before stopping (allows quick reconnections)
-                setTimeout(() => {
-                    if (utils.getActiveStreamClients().size === 0) {
-                        eufy.stopStreamForDevice(requestedDevice);
-                        transcode.stopTranscoding();
-
-                        // Release device after additional 2 second delay
-                        setTimeout(() => {
-                            if (utils.getActiveStreamClients().size === 0) {
-                                utils.log(`📹 Device released: ${currentDevice}`, 'info');
-                                currentDevice = null;
-                            }
-                        }, 2000);
-                    }
-                }, 5000);
-            }
+            if (utils.getActiveStreamClients().size === 0) scheduleStreamStop(requestedDevice);
         });
     });
 
@@ -367,7 +439,7 @@ function initRestServer() {
 
         // Whitelist of allowed configuration keys for security
         const allowedKeys = ['EUFY_CONFIG', 'TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
-            'HWACCEL', 'RECORDING_HWACCEL', 'RECORDING_PRESET', 'RECORDING_SCALE', 'RECORDING_CRF', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
+            'HWACCEL', 'RECORDING_HWACCEL', 'RECORDING_PRESET', 'RECORDING_SCALE', 'RECORDING_CRF', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB', 'LIVE_MAX_MINUTES'];
         // Log levels and hardware acceleration must be one of the known values
         const validValues = {
             HWACCEL: ['none', 'vaapi'],
@@ -381,6 +453,10 @@ function initRestServer() {
         if ('CACHE_MAX_MB' in newConfig) {
             newConfig.CACHE_MAX_MB = utils.parseCacheLimit(newConfig.CACHE_MAX_MB, null);
             if (newConfig.CACHE_MAX_MB === null) invalid.push('CACHE_MAX_MB');
+        }
+        if ('LIVE_MAX_MINUTES' in newConfig) {
+            newConfig.LIVE_MAX_MINUTES = utils.parseLiveLimit(newConfig.LIVE_MAX_MINUTES, null);
+            if (newConfig.LIVE_MAX_MINUTES === null) invalid.push('LIVE_MAX_MINUTES');
         }
         for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
             'RECORDING_PRESET', 'RECORDING_SCALE', 'RECORDING_CRF']) {

@@ -84,6 +84,10 @@ function uiInit() {
                 uiCleanupDevicePicture();
                 document.getElementById('device-picture').replaceChildren();
 
+                // A station shows its cameras instead
+                uiOverviewOnDeviceChange(deviceSn);
+                uiUpdateBackButton();
+
                 // Event list belongs to the device
                 if (typeof uiEventsOnDeviceChange === 'function') uiEventsOnDeviceChange(deviceSn);
 
@@ -252,6 +256,7 @@ function uiReset() {
  * Removes everything that belongs to the selected device
  */
 function uiClearDevice() {
+    uiOverviewClear();
     document.getElementById('station-version').textContent = '';
     document.getElementById('device-info').replaceChildren();
     document.getElementById('device-picture').replaceChildren();
@@ -467,6 +472,49 @@ function uiMakeDeviceList(devices, names = {}) {
 }
 
 /**
+ * Select Device
+ * Same as choosing the device in the dropdown
+ * @param {string} deviceSn - Device serial number
+ * @param {boolean} [startLive] - Also start the live video
+ */
+function uiSelectDevice(deviceSn, startLive = false) {
+    const select = document.getElementById('device-select');
+    if (select.disabled || !Array.from(select.options).some(option => option.value === deviceSn)) return;
+    select.value = deviceSn;
+    select.dispatchEvent(new Event('change'));
+
+    // Do not wait for the answer with the commands: reading the presets of a camera can take many seconds.
+    // The toolbar is completed when it arrives.
+    if (startLive) {
+        uiUpdateDeviceToolBar(false);
+        uiShowVideoButton(true);
+        const videoBtn = document.getElementById('device-video-btn');
+        if (videoBtn.className === 'connect') videoBtn.click();
+    }
+}
+
+/**
+ * Button back to the overview of the station, first in the toolbar of every camera an overview shows
+ */
+function uiUpdateBackButton() {
+    document.getElementById('toolbar-back')?.remove();
+    const stationSn = uiOverviewStationOf(uiGetDeviceSn());
+    if (!stationSn) return;
+
+    const btn = document.createElement('button');
+    btn.id = 'toolbar-back';
+    btn.type = 'button';
+    btn.textContent = '\u2039 Overview';
+    btn.title = 'Back to all cameras of the station';
+    btn.disabled = document.getElementById('device-select').disabled;
+    btn.addEventListener('click', () => {
+        uiSetView('live');   // the overview belongs to this view
+        uiSelectDevice(stationSn);
+    });
+    document.getElementById('device-toolbar').prepend(btn);
+}
+
+/**
  * Lock Device List
  * Disables device dropdown and refresh button during video streaming
  * (a refresh clears the picture area and rebuilds the toolbar, which would kill the running video)
@@ -475,6 +523,8 @@ function uiMakeDeviceList(devices, names = {}) {
 function uiLockDeviceList(lock) {
     document.getElementById('device-select').disabled = lock;
     document.getElementById('device-update-btn').disabled = lock;
+    const backBtn = document.getElementById('toolbar-back');
+    if (backBtn) backBtn.disabled = lock;
 }
 
 /**
@@ -830,6 +880,9 @@ function uiShowVideoButton(show) {
 function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = false } = {}) {
     const toolbarContainer = document.getElementById('device-toolbar');
 
+    // A running video shows its buffer there
+    const runningText = isStreaming ? document.getElementById('toolbar-text') : null;
+
     // The presets may be outside the toolbar (narrow layout), so they are not removed with its content
     uiStopPtz();
     uiPtzError(null);
@@ -839,6 +892,7 @@ function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = f
     // Switch between live view / picture and event list comes first, the video button (static element, keeps its state) next to it
     const videoBtn = document.getElementById('device-video-btn');
     toolbarContainer.replaceChildren(uiCreateViewSwitch(), videoBtn);
+    uiUpdateBackButton();
 
     if (views && views.length > 1) toolbarContainer.appendChild(uiCreateLensSelect(views));
 
@@ -884,9 +938,8 @@ function uiUpdateDeviceToolBar(showPresets, presets, { views = [], calibrate = f
 
     if (calibrate) toolbarContainer.appendChild(uiCreateCalibrateButton());
 
-    const toolbarText = document.createElement('span');
+    const toolbarText = runningText || document.createElement('span');
     toolbarText.id = 'toolbar-text';
-    toolbarText.textContent = null;
     toolbarContainer.appendChild(toolbarText);
 
     const wifi = document.createElement('div');
@@ -972,11 +1025,11 @@ const lensViews = new Map();    // Device serial -> selected lens ('all' or a le
 
 /**
  * Lens selected for the current device
- * @returns {string|undefined} 'all' or a lens id, undefined if the camera offers no choice
+ * @returns {string|undefined} 'all' or a lens id, undefined if the camera offers no choice (or it is not known yet)
  */
 function uiGetLensView() {
     const select = document.getElementById('toolbar-lens-select');
-    return select ? select.value : undefined;
+    return select ? select.value : lensViews.get(uiGetDeviceSn());
 }
 
 /**
@@ -1063,6 +1116,16 @@ function uiChangePositionPresetError(errorMessage) {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/**
+ * Name of a device as shown in the device list
+ * @param {string} deviceSn - Device serial number
+ * @returns {string} Name, or the serial number if the device is not listed
+ */
+function uiGetDeviceName(deviceSn) {
+    const option = Array.from(document.getElementById('device-select').options).find(entry => entry.value === deviceSn);
+    return option ? option.textContent : deviceSn;
+}
 
 /**
  * Get Device Serial Number

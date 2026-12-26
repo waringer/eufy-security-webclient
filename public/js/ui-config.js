@@ -44,6 +44,7 @@ const configFields = [
         key: 'FFMPEG_THREADS', id: 'config-ffmpeg-threads', effect: 'video', softwareOnly: true,
         check: (value) => uiConfigCheckNumber(value, 0, 64)
     },
+    { key: 'LIVE_MAX_MINUTES', id: 'config-live-max-minutes', check: (value) => uiConfigCheckNumber(value, 0, 1440) },
     { key: 'FFMPEG_SHORT_KEYFRAMES', id: 'config-short-keyframes', effect: 'video' },
     {
         key: 'RECORDING_SCALE', id: 'config-recording-scale', scale: true,

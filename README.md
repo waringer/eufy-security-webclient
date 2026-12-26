@@ -6,6 +6,7 @@ A web-based client and video transcoding server using [eufy-sdk](https://github.
 - **Live video streaming** from Eufy cameras with H.265 to H.264/AAC transcoding (supports both H.265 and H.264 streams)
 - **Automatic snapshot extraction** from video stream with adaptive keyframe detection
 - **Device selection and control** via intuitive web UI
+- **Station overview**: all cameras of a HomeBase with their current picture, its age, battery and WiFi
 - **Comprehensive device property display** with collapsible, grouped sections and pinning support
 - **Usable on phones**: one-column layout with pan and tilt buttons on narrow screens
 - **Theme switcher** with light and dark mode support (persisted in browser)
@@ -41,6 +42,7 @@ eufy-security-webclient/
 │   │   ├── ui-config.js          # Configuration dialog
 │   │   ├── ui-deviceproperties.js # Device property definitions and display
 │   │   ├── ui-events.js          # Event list, event popup and live refresh
+│   │   ├── ui-overview.js        # Overview of a station with its cameras
 │   │   ├── ui-debug.js           # Debug view (client and server log)
 │   │   ├── video.js              # Video player and MSE logic
 │   │   ├── ws-client.js          # WebSocket client communication
@@ -87,7 +89,7 @@ The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions 
 |-----|---------|
 | `latest` | Newest release |
 | `X.Y` (e.g. `0.8`) | Newest release of this version line |
-| `X.Y.Z` (e.g. `0.8.4`) | Exactly this release |
+| `X.Y.Z` (e.g. `0.8.5`) | Exactly this release |
 
 The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
 
@@ -154,6 +156,7 @@ Configuration is managed through `data/config.json`. Create this file before fir
   "VIDEO_SCALE": "1280:-2",
   "FFMPEG_THREADS": "4",
   "FFMPEG_SHORT_KEYFRAMES": false,
+  "LIVE_MAX_MINUTES": 15,
   "HWACCEL": "none",
   "RECORDING_HWACCEL": "none",
   "RECORDING_PRESET": "veryfast",
@@ -179,6 +182,7 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | VIDEO_SCALE             | 1280:-2                | Video scaling `width:height` (`-2` = keep the aspect ratio, empty = no scaling). Only plain numbers, no ffmpeg expressions like `iw/2` |
 | FFMPEG_THREADS          | 4                      | Number of ffmpeg threads (0-64, 0 = automatic) |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
+| LIVE_MAX_MINUTES        | 15                     | Time limit of a live stream in minutes (0-1440, 0 = no limit), see [Time limit](#time-limit) |
 | HWACCEL                 | none                   | Hardware acceleration of the live video: `none` (libx264) or `vaapi` (Intel GPU, see below) |
 | RECORDING_HWACCEL       | none                   | The same for the conversion of H.265 event recordings to H.264 |
 | RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
@@ -199,6 +203,7 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | VIDEO_SCALE             | 1280:-2                | ffmpeg video scaling |
 | FFMPEG_THREADS          | 4                      | Number of ffmpeg threads |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
+| LIVE_MAX_MINUTES        | 15                     | Time limit of a live stream in minutes (0-1440, 0 = no limit) |
 | HWACCEL                 | none                   | Hardware acceleration of the live video (`none` / `vaapi`) |
 | RECORDING_HWACCEL       | none                   | Hardware acceleration of the conversion of event recordings (`none` / `vaapi`) |
 | RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
@@ -257,6 +262,13 @@ The ⏻ icon at the right of the header shows the connection to the server (gree
 
 **Note**: Device selection and the device refresh button are locked while video is streaming to prevent conflicts. Stop the video before switching devices.
 
+### Station Overview
+Select the HomeBase in the device list to see all cameras behind it:
+- **Picture**: the latest event picture or the snapshot of the last live video, whichever is newer, with its age (the tooltip shows the exact time). The age of an event picture assumes that the browser and the station use the same time zone
+- **Battery and WiFi**, for cameras that report them; a battery below 20 % is highlighted
+- **Click a picture** to open the camera, or ▶ to open it and start the live video. "Overview" in the toolbar of the camera leads back; like the device list it is locked while video is streaming
+- **Live update**: a tile changes its picture and is highlighted for a moment when a new one arrives. Opening the overview also asks the station for newer event pictures (at most every 5 minutes)
+
 ### Direct Video Stream Access
 With a [login](#security) the player has to send it, e.g. `http://user:password@localhost:3001/<SERIAL_NUMBER>.mp4`.
 
@@ -273,6 +285,11 @@ This allows you to:
 
 The stream will start automatically when accessed and uses fMP4 format with H.264 video and AAC audio.
 
+### Time Limit
+A live stream ends after `LIVE_MAX_MINUTES` (default 15), so a forgotten browser tab does not keep the camera running. The limit starts with the first viewer and applies to all viewers of the stream; further viewers and quick reconnects do not extend it. The web UI shows the reason and does not reconnect, start the video again to continue.
+
+With `0` a stream runs as long as somebody is watching. That also applies to battery cameras and can drain them.
+
 ### Automatic Snapshots
 The server automatically extracts high-quality JPEG snapshots from the video stream:
 - Uses **adaptive keyframe detection** to identify I-frames with best quality
@@ -281,12 +298,12 @@ The server automatically extracts high-quality JPEG snapshots from the video str
 - Available for all WebSocket clients via picture property updates
 
 ### Event List
-The "Events" view shows the events of the selected camera that are stored on its HomeBase:
+The "Events" view shows the events of the selected camera that are stored on its HomeBase. With the HomeBase selected it shows the events of all cameras in one list, each with the name of its camera:
 - **One day at a time**: step a day or a week back and forth, jump to today or reload the list
 - **Each event** shows its thumbnail, start time, duration and what was detected, e.g. `Person, Pet` or `Person (Alex)` for a recognised person
 - **Click an event** to open its image in a popup; the detection pictures (the parts of the image the AI recognised something in) are shown below it. The arrow keys or the buttons step through the events of the day, Escape closes the popup
 - **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves the original of the camera as MP4. An H.265 recording is not converted for the download, so it is available much sooner, smaller and in full quality, but the player has to support H.265 (e.g. VLC). The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4. Meanwhile the popup shows what the server is doing (waiting for other requests of the station, loading, converting H.265 to H.264) and how far it is; the server log tells how long each step took
-- **Live update**: while the list of today is shown, it reloads in the background when a new event of that camera arrives (several times, because the station completes an event only after its recording has ended)
+- **Live update**: while the list of today is shown, it reloads in the background when a new event of that camera (or of any camera of the HomeBase) arrives (several times, because the station completes an event only after its recording has ended)
 
 The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings`: the original, and for an H.265 recording that was played also its H.264 version, because not every browser can play H.265.
 
@@ -318,6 +335,7 @@ With a [login](#security) all endpoints except `/health` need HTTP Basic authent
 - **GET /config**: Get current configuration. The Eufy password is not included, `EUFY_CONFIG.passwordSet` tells whether one is set
 - **POST /config**: Update configuration (JSON body). An empty or missing `EUFY_CONFIG.password` leaves the password unchanged; `EUFY_CONFIG.persistentDir` can only be set in `config.json`. Only the given options are changed. Invalid values are refused with status 400, `invalidFields` lists the options
 - **GET /:serialNumber.mp4**: Video transcoding stream endpoint (e.g., `/T8410P11234567890.mp4`)
+- **GET /device-picture/:serialNumber**: Current JPEG of a camera, its latest event picture or snapshot, whichever is newer
 - **GET /event-thumb/:recordId**: JPEG thumbnail of an event (only for events of a list the server delivered)
 - **GET /event-crop/:pictureId**: JPEG detection picture of an event (only for events of a list the server delivered)
 - **GET /event-video/:recordId**: MP4 recording of an event, with Range support for seeking; `?download=<name>` sends it as file `<name>.mp4`, `?original=1` delivers the video as the camera recorded it instead of H.264 (only for events of a list the server delivered; at most 120 requests per minute and client, see `RECORDING_RATE_LIMIT`)
@@ -330,7 +348,8 @@ The server provides a JSON-based WebSocket API at `ws://localhost:3001/api` for:
 - Real-time device status updates
 - Camera control commands
 - Event notifications (motion, person, pet, vehicle, sound detection)
-- Event history of a device (`device.get_events`)
+- Event history of a device, or of all cameras behind a station (`device.get_events`)
+- Cameras behind a station with name, battery, WiFi and the version and time of their current picture (`station.get_cameras`); the `start_listening` result lists the serial numbers per station as `stationCameras`. The event `picture time` tells that the time of a camera's event picture became known
 - Storage report of a HomeBase 3 (`station.get_storage`)
 - Calibration of the pan and tilt motors (`device.calibrate`)
 - State of the Eufy login: part of the `start_listening` result (`unconfigured`, `connecting`, `captcha`, `2fa`, `ok`, `error`), changes are sent as events (`login state`, `captcha request`, `verify code request`, `login ok`, `login error`). The devices are listed once it is `ok`; until then device commands fail with `Not connected to Eufy`

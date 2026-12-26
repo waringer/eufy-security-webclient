@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const utils = require('./utils');
 const { loadSdk, getSdkVersion } = require('./eufy-sdk');
-const { buildDeviceProperties, buildStorageProperties, maskCredentials } = require('./property-meta');
+const { buildDeviceProperties, buildStorageProperties, maskCredentials, plainValue } = require('./property-meta');
 const events = require('./events');
 
 const transcode = require('./transcode');
@@ -31,6 +31,7 @@ let connectAttempt = 0;                     // Counts connects and closes, a log
 let wsEvnentHandlersRegistered = false;     // Flag to prevent duplicate handler registration
 let currentStreamingSN = null;              // Serial number of currently streaming device
 let activeStream = null;                    // Live stream consumer of the current device
+let openBudgetNotice = null;                // Battery budget notice that came while nobody was watching
 let currentView = null;                     // Lens id of the current stream, null = all lenses
 let streamStart = 0;                        // Counts stream starts and stops, a start that was overtaken is dropped
 const stations = new Set();                 // Serial numbers of discovered stations
@@ -179,7 +180,10 @@ async function connect(eufyConfig) {
             getDevice: (sn) => devices.get(sn) || (eufyClient ? eufyClient.getDevice(sn) : null),
             getInfo: (sn) => deviceInfo.get(sn),
             listDeviceSerials: () => Array.from(deviceInfo.keys()),
-            onRecordingProgress: ({ deviceSn, ...progress }) => broadcastDeviceEvent('recording progress', deviceSn, progress)
+            getStationCameras: (sn) => getStationCameras()[sn],
+            onRecordingProgress: ({ deviceSn, ...progress }) => broadcastDeviceEvent('recording progress', deviceSn, progress),
+            // The picture may be known already, then no picture update follows
+            onPictureTime: (sn) => broadcastDeviceEvent('picture time', sn)
         });
 
         const client = new sdk.EufyMega({
@@ -581,23 +585,25 @@ const pictureLookups = new Set();   // devices whose event picture is being look
  * the one the UI got with the properties. Tries again if the station is busy or refuses: right after the
  * login all clients ask at once, and nobody else would ask for the picture later.
  * @param {string} sn - Device serial number
+ * @returns {Promise<boolean>} False if the station does not answer or the connection to Eufy is gone
  */
 async function refreshEventPictureInBackground(sn) {
-    if (pictureLookups.has(sn)) return;   // its picture is sent to all clients
+    if (pictureLookups.has(sn)) return true;   // its picture is sent to all clients
     pictureLookups.add(sn);
     try {
         for (const delay of [0, 1000, 2000, 4000, 8000, 15000, 30000]) {
             if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-            if (!isConnected()) return;
+            if (!isConnected()) return false;
             try {
                 const picture = await events.refreshLatestEventPicture(sn);
                 if (picture) broadcastPicture(sn, picture);
-                return;
+                return true;
             } catch (error) {
                 utils.log(`No station event picture for ${sn}: ${error.message}`, 'debug');
-                if (error.code === 'ETIMEDOUT') return;   // the station does not answer, do not fill its queue
+                if (error.code === 'ETIMEDOUT') return false;   // the station does not answer, do not fill its queue
             }
         }
+        return true;
     } finally {
         pictureLookups.delete(sn);
     }
@@ -672,19 +678,23 @@ function isOtherViewStreaming(serialNumber, view) {
  * @param {number|null} [view] - Lens id, null = all lenses, undefined = whatever is streaming (else all lenses)
  */
 async function startStreamForDevice(serialNumber, view) {
-    // Verify Eufy client is connected
-    if (!isConnected()) {
-        currentStreamingSN = null;
-        utils.log('❌ Eufy client is not connected. Cannot start livestream.', 'error');
+    // Already streaming (or starting) this device
+    if (currentStreamingSN === serialNumber && (view === undefined || view === currentView)) {
+        utils.log(`ℹ️ Livestream for device ${serialNumber} is already active.`, 'warn');
+        // The battery budget ran out while a viewer was reconnecting
+        if (openBudgetNotice) openBudgetNotice.extend();
+        openBudgetNotice = null;
         return;
     }
 
-    // Already streaming (or starting) this device
+    // Verify Eufy client is connected
+    if (!isConnected()) {
+        await null;   // the caller registers its client after this call, failStreamStart() ends the registered ones
+        failStreamStart(serialNumber, 'The server is not connected to the Eufy cloud.');
+        return;
+    }
+
     if (currentStreamingSN === serialNumber) {
-        if (view === undefined || view === currentView) {
-            utils.log(`ℹ️ Livestream for device ${serialNumber} is already active.`, 'warn');
-            return;
-        }
         // Other lens: the picture changes, so the transcoder has to start over as well
         utils.log(`🔀 Switching the lens of ${serialNumber}`, 'debug');
         transcode.stopTranscoding();
@@ -701,6 +711,7 @@ async function startStreamForDevice(serialNumber, view) {
     try {
         const device = devices.get(serialNumber) || await eufyClient.getDevice(serialNumber);
         const camera = device.camera && device.camera();
+        await null;   // the caller registers its client after this call, failStreamStart() ends the registered ones
         if (start !== streamStart) return;
         if (!camera || !camera.live) {
             failStreamStart(serialNumber, 'This device has no live stream.');
@@ -765,10 +776,23 @@ async function startStreamForDevice(serialNumber, view) {
         utils.log(`❌ Livestream error for ${serialNumber}: ${error && error.message ? error.message : error}`, 'error');
     });
 
+    // Battery cameras: the SDK ends the stream after its battery budget (45 s) unless it is extended.
+    // LIVE_MAX_MINUTES (rest.js) limits the stream instead.
+    stream.on('budget', (notice) => {
+        if (activeStream !== stream) return;
+        if (utils.getActiveStreamClients().size === 0) {
+            openBudgetNotice = notice;   // a viewer may come back before the SDK ends the stream (10 s)
+            return;
+        }
+        utils.log(`🔋 Extending the battery budget of ${serialNumber}`, 'debug');
+        notice.extend();
+    });
+
     stream.on('stop', () => {
         utils.log(`⏹️ Livestream stopped for device: ${serialNumber}`, 'debug');
         if (activeStream !== stream) return; // stopped by us (stop/switch)
         activeStream = null;
+        openBudgetNotice = null;
 
         // Source ended while clients are still watching (e.g. connection issues)
         if (utils.getActiveStreamClients().size !== 0) {
@@ -834,6 +858,7 @@ function failStreamStart(serialNumber, message, error) {
 function stopActiveStream() {
     const stream = activeStream;
     activeStream = null;
+    openBudgetNotice = null;
     streamStart++;   // also drops a start that is still waiting for the camera
     if (stream) {
         try {
@@ -908,7 +933,8 @@ function registerWebSocketHandlers() {
                     login: getLoginState(),
                     stations: ready ? Array.from(stations) : [],
                     devices: ready ? getSortedDeviceSerials() : [],
-                    deviceNames: ready ? getDeviceNames() : {}
+                    deviceNames: ready ? getDeviceNames() : {},
+                    stationCameras: ready ? getStationCameras() : {}
                 }
             }
         };
@@ -980,6 +1006,27 @@ function registerWebSocketHandlers() {
     });
 
     /**
+     * station.get_cameras Command
+     * Cameras behind a station for its overview. The pictures are loaded from /device-picture; newer ones the
+     * station knows are looked up afterwards and announced as picture updates.
+     */
+    wsApi.registerMessageHandler('station.get_cameras', async (message) => {
+        if (!isConnected()) return notConnected(message, { cameras: [] });
+
+        const serialNumber = message.serialNumber;
+        const serials = getStationCameras()[serialNumber] || [];
+        try {
+            const cameras = await Promise.all(serials.map(describeCamera));
+            refreshStationPictures(serialNumber, serials).catch(error =>
+                utils.log(`❌ Picture lookup for station ${serialNumber} failed: ${error.message}`, 'warn'));
+            return { type: 'result', messageId: 'station.get_cameras', success: true, result: { serialNumber, cameras } };
+        } catch (error) {
+            utils.log(`❌ Failed to list the cameras of ${serialNumber}: ${error.message}`, 'error');
+            return { type: 'result', messageId: 'station.get_cameras', success: false, errorCode: error.message, result: { serialNumber, cameras: [] } };
+        }
+    });
+
+    /**
      * station.get_storage Command
      * Storage report of the HomeBase 3 a device belongs to (values of the 'HomeBase Storage' property group)
      */
@@ -1044,7 +1091,8 @@ function registerWebSocketHandlers() {
 
     /**
      * device.get_events Command
-     * Events of one day (default today) from the station's history, newest first
+     * Events of one day (default today) from the station's history, newest first.
+     * For a station the events of all its cameras.
      * message: { serialNumber, date: 'YYYYMMDD' }
      */
     wsApi.registerMessageHandler('device.get_events', async (message) => {
@@ -1195,97 +1243,158 @@ function registerWebSocketHandlers() {
 }
 
 /**
+ * Select Picture
+ * Decides whether the event picture or the snapshot of the last video is the newer picture of a camera
+ * @param {string} deviceSN - Device serial number
+ * @param {Object|null} picture - Event picture { data: Buffer, type } or null
+ * @returns {{source: string, data: Buffer, hash: string, time: string|null, snapshot: Buffer|null}|null}
+ *          source: 'event' | 'snapshot'; time: ISO time, or local time of the station without time zone;
+ *          snapshot: the snapshot, also if the event picture is newer; null if there is no picture at all
+ */
+function selectPicture(deviceSN, picture) {
+    const snapshotTime = utils.loadSnapshotDatetime(deviceSN);
+
+    // No event picture (e.g. after a restart, the SDK keeps them in memory only):
+    // fall back to the latest snapshot saved from a video stream
+    if (!picture || !picture.data) {
+        const snapshot = utils.loadSnapshotFromDisk(deviceSN);
+        return snapshot && { source: 'snapshot', data: snapshot, hash: utils.generateChecksum(snapshot), time: snapshotTime, snapshot };
+    }
+
+    // Remember when this picture was seen first
+    const hash = utils.generateChecksum(picture.data);
+    let stored = utils.loadPictureHash(deviceSN);
+    if (!stored || stored.hash !== hash) {
+        utils.log(`🆕 New event picture for device ${deviceSN}`, 'debug');
+        stored = utils.savePictureHash(deviceSN, hash);
+    }
+
+    const snapshot = snapshotTime ? utils.loadSnapshotFromDisk(deviceSN) : null;
+    if (snapshot && new Date(stored.datetime) < new Date(snapshotTime)) {
+        return { source: 'snapshot', data: snapshot, hash: utils.generateChecksum(snapshot), time: snapshotTime, snapshot };
+    }
+    return { source: 'event', data: picture.data, hash, time: utils.loadPictureEventStart(deviceSN, hash) || stored.datetime, snapshot };
+}
+
+/**
  * Check Device Picture Property
- * Determines if a newer snapshot is available and returns updated picture data
- * Uses MD5 checksums and timestamps to detect changes
+ * Adds the video snapshot to the event picture of a device and tells which of them is newer
  * @param {string} deviceSN - Device serial number
  * @param {Object} properties - Current picture properties
- * @returns {Object} Updated picture properties or original if no update available
+ * @returns {Object} Updated picture properties or original if there is no snapshot
  */
 function checkDevicePictureProperty(deviceSN, properties) {
     try {
-        // No event picture (e.g. after a restart, the SDK keeps them in memory only):
-        // fall back to the latest snapshot saved from a video stream
-        if (!properties || !properties.data) {
-            const snapshot = utils.loadSnapshotFromDisk(deviceSN);
-            if (snapshot) {
-                return {
-                    "data": {
-                        "type": "Buffer",
-                        "data": Array.from(snapshot)
-                    },
-                    "type": {
-                        "ext": "jpg",
-                        "mime": "image/jpeg"
-                    },
-                    "isSnapshot": true,
-                    "isRecent": "snapshot"
+        const selected = selectPicture(deviceSN, properties);
+        if (selected && selected.snapshot) {
+            const result = {
+                "data": {
+                    "type": "Buffer",
+                    "data": Array.from(selected.snapshot)
+                },
+                "type": {
+                    "ext": "jpg",
+                    "mime": "image/jpeg"
+                },
+                "isSnapshot": true,
+                "isRecent": selected.source
+            };
+            if (properties && properties.data) {
+                result.eventData = {
+                    "type": "Buffer",
+                    "data": Array.from(properties.data)
+                };
+                result.eventType = {
+                    "ext": properties.type.ext,
+                    "mime": properties.type.mime
                 };
             }
+            return result;
         }
-
-        if (properties && properties.data) {
-            properties.isSnapshot = false;
-            let isPictureRecent = true;
-
-            // Calculate checksum of current picture data
-            const checksum = utils.generateChecksum(properties.data);
-            let previousChecksum = utils.loadPictureHash(deviceSN);
-
-            // First time seeing this device
-            if (!previousChecksum) {
-                utils.log(`No previous picture checksum found for device ${deviceSN}, saving current checksum.`, 'debug');
-                previousChecksum = utils.savePictureHash(deviceSN, checksum);
-            } else if (checksum !== previousChecksum.hash) {
-                // Picture data has changed - use current data
-                utils.log(`🆕 Picture checksum changed for device ${deviceSN}`, 'debug');
-                previousChecksum = utils.savePictureHash(deviceSN, checksum);
-            }
-
-            // Check if a newer snapshot file exists
-            const snapshotTime = utils.loadSnapshotDatetime(deviceSN);
-            if (snapshotTime) {
-                utils.log(`Previous snapshot time for device ${deviceSN}: ${snapshotTime}`, 'debug');
-
-                // Snapshot is newer than picture property - use snapshot
-                if (new Date(previousChecksum.datetime) < new Date(snapshotTime)) {
-                    utils.log(`New snapshot available for device ${deviceSN}, loading from disk.`, 'debug');
-
-                    isPictureRecent = false;
-                }
-
-                const snapshot = utils.loadSnapshotFromDisk(deviceSN);
-                if (snapshot) {
-                    utils.log(`Replacing picture data with snapshot for device ${deviceSN}`, 'debug');
-                    // Return snapshot data in expected format
-                    return {
-                        "data": {
-                            "type": "Buffer",
-                            "data": Array.from(snapshot)
-                        },
-                        "type": {
-                            "ext": "jpg",
-                            "mime": "image/jpeg"
-                        },
-                        "eventData": {
-                            "type": "Buffer",
-                            "data": Array.from(properties.data)
-                        },
-                        "eventType": {
-                            "ext": properties.type.ext,
-                            "mime": properties.type.mime
-                        },
-                        "isSnapshot": true,
-                        "isRecent": isPictureRecent ? "event" : "snapshot"
-                    }
-                }
-            }
-        }
+        if (properties && properties.data) properties.isSnapshot = false;
     } catch (error) {
         utils.log(`❌ Error checking picture property for device ${deviceSN}: ${error.message}`, 'error');
     }
 
     return properties;
+}
+
+/**
+ * Current picture of a camera (event picture or snapshot, whichever is newer)
+ * @param {string} sn - Device serial number
+ * @returns {Promise<Buffer|null>} JPEG, null if the device is unknown or has no picture
+ */
+async function getDevicePicture(sn) {
+    const device = devices.get(sn);
+    if (!device) return null;
+    const selected = selectPicture(sn, await getStoredPicture(device));
+    return selected && selected.data;
+}
+
+/**
+ * Whether a device is a camera
+ * @param {Device} [device] - SDK device object
+ * @returns {boolean} True for cameras
+ */
+function isCamera(device) {
+    return !!(device && device.camera && device.camera());
+}
+
+/**
+ * Cameras behind each station. Cameras without a station (their own station) are not listed.
+ * @returns {Object} Station serial -> camera serials in the order of the device list
+ */
+function getStationCameras() {
+    const result = {};
+    for (const sn of getSortedDeviceSerials()) {
+        const stationSn = stationSnByDevice.get(sn);
+        const station = devices.get(stationSn);
+        if (stationSn === sn || !station || isCamera(station) || !isCamera(devices.get(sn))) continue;
+        (result[stationSn] = result[stationSn] || []).push(sn);
+    }
+    return result;
+}
+
+/**
+ * What the station overview shows of a camera
+ * @param {string} sn - Device serial number
+ * @returns {Promise<Object>} { serialNumber, name, live, picture, battery?, charging?, wifiRssi?, wifiSignalLevel? }
+ */
+async function describeCamera(sn) {
+    const device = devices.get(sn);
+    const properties = device.getProperties() || {};
+    const battery = device.battery && device.battery();   // knows which cameras have no cell
+    const selected = selectPicture(sn, await getStoredPicture(device));
+    return {
+        serialNumber: sn,
+        name: getDeviceName(sn),
+        live: !!device.camera().live,
+        picture: selected && { version: selected.hash, time: selected.time, source: selected.source },
+        battery: battery ? battery.level : undefined,
+        charging: battery ? battery.charging : undefined,
+        wifiRssi: plainValue(properties.wifiRssi),
+        wifiSignalLevel: plainValue(properties.wifiSignalLevel)
+    };
+}
+
+const STATION_LOOKUP_INTERVAL_MS = 5 * 60000;
+const stationLookups = new Map();   // station serial -> time of the last picture lookup for all its cameras
+
+/**
+ * Look up the newest event pictures of all cameras of a station in the background. One camera after the other:
+ * the station answers one request at a time, and requests of the user get their turn in between.
+ * @param {string} stationSn - Station serial number
+ * @param {string[]} cameras - Camera serial numbers
+ */
+async function refreshStationPictures(stationSn, cameras) {
+    if (Date.now() - (stationLookups.get(stationSn) || 0) < STATION_LOOKUP_INTERVAL_MS) return;
+    stationLookups.set(stationSn, Date.now());
+    for (const sn of cameras) {
+        if (!await refreshEventPictureInBackground(sn)) {
+            stationLookups.delete(stationSn);   // not finished, the next request tries again
+            return;
+        }
+    }
 }
 
 /**
@@ -1312,6 +1421,7 @@ async function close() {
         loginState = { status: 'connecting' };   // not sent: connect() or the end of the process follows
         stations.clear();
         devices.clear();
+        stationLookups.clear();
         const client = eufyClient;
         eufyClient = null;
         return await client.disconnect();
@@ -1335,6 +1445,7 @@ module.exports = {
     isOtherViewStreaming,
     startStreamForDevice,
     stopStreamForDevice,
+    getDevicePicture,
     getEventThumbnail: (recordId) => events.getThumbnail(recordId),
     getEventCropPicture: (pictureId) => events.getCropPicture(pictureId),
     getEventRecording: (recordId, original) => events.getRecording(recordId, original),

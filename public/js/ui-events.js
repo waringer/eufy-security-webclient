@@ -1,4 +1,5 @@
 // Event list of the selected device: the events of one day from the station's history (with thumbnails).
+// For a station the list holds the events of all its cameras.
 // The main area shows either the live view / picture, the event list or (debug mode) the debug logs;
 // a switch in the toolbar changes the view.
 // A click on an event opens its image in a popup.
@@ -221,10 +222,11 @@ function uiEventsOnLiveEvent(deviceSn) {
 }
 
 /**
- * True while the event list of today is shown for the device
+ * True while the event list of today is shown for the device or its station
  */
 function uiEventsShowsToday(deviceSn) {
-    return currentView === 'events' && deviceSn === eventsDeviceSn && !!eventsDay && eventsDay.getTime() === uiEventsToday().getTime();
+    const isListed = deviceSn === eventsDeviceSn || (!!eventsDeviceSn && uiOverviewStationOf(deviceSn) === eventsDeviceSn);
+    return currentView === 'events' && isListed && !!eventsDay && eventsDay.getTime() === uiEventsToday().getTime();
 }
 
 /**
@@ -332,7 +334,15 @@ function uiEventsShow(message) {
         detection.textContent = uiEventsDetectionLabel(event);
         detection.title = detection.textContent;
 
-        item.append(link, meta, detection);
+        item.append(link);
+        if (event.deviceSn !== eventsDeviceSn) {   // list of a station: tell the camera
+            const camera = document.createElement('div');
+            camera.className = 'camera-name';
+            camera.textContent = uiGetDeviceName(event.deviceSn);
+            camera.title = camera.textContent;
+            item.append(camera);
+        }
+        item.append(meta, detection);
         return item;
     });
 
@@ -352,8 +362,7 @@ function uiEventsOpenPopup(index) {
     if (!event) return;
     popupIndex = index;
 
-    const select = document.getElementById('device-select');
-    const deviceName = select && select.selectedIndex >= 0 ? select.options[select.selectedIndex].textContent : event.deviceSn;
+    const deviceName = uiGetDeviceName(event.deviceSn);
     const detection = uiEventsDetectionLabel(event);
     document.getElementById('event-popup-title').textContent =
         `${deviceName} - ${event.start || ''} (${uiEventsFormatDuration(event.durationSec || 0)})${detection ? ` - ${detection}` : ''}`;

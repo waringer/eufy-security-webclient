@@ -140,6 +140,7 @@ function startTranscoding() {
     initSegment = null;
     isCapturingInit = true;
     lastKeyframeSegment = null;
+    lastSnapshotBuffer = null;   // may still hold a picture of the previous camera
     segmentCounter = 0;
     segmentSizes = [];
     largestSegmentSize = 0;
@@ -774,10 +775,10 @@ module.exports = {
     get videoMetadata() { return videoMetadata; },
     get audioMetadata() { return audioMetadata; },
     get getOutputStream() { return outputStream; },
-    get getInitSegment() { return initSegment; },
+    get getInitSegment() { return isCapturingInit ? null : initSegment; },
     get videoScale() { return CONFIG.VIDEO_SCALE; },
     get isTranscoding() { return isTranscoding; },
-    get hasInitSegment() { return initSegment !== null; },
+    get hasInitSegment() { return !isCapturingInit && initSegment !== null; },
     get hasKeyframeSegment() { return lastKeyframeSegment !== null; },
 
     // Writable property setter

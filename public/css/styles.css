@@ -1012,6 +1012,7 @@ span.false {
 /* ========== Event list ========== */
 /* The main area shows either the live view / picture, the event list or the debug logs (switch in the toolbar) */
 .main-content:not([data-view="live"]) #device-picture,
+.main-content:not([data-view="live"]) #station-overview,
 .main-content:not([data-view="events"]) #events-panel,
 .main-content:not([data-view="debug"]) #debug-panel,
 .main-content:not([data-view="live"]) #toolbar-presets,
@@ -1080,6 +1081,92 @@ span.false {
     grid-column: 1 / -1;
     color: var(--text-tertiary);
     padding: 0.5rem 0;
+}
+
+/* Overview of a station: tiles of its cameras, based on the event tiles */
+#station-overview {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 1rem;
+    padding: 1rem 1.5rem;
+}
+
+#station-overview[hidden],
+.camera-tile [hidden] {
+    display: none;
+}
+
+.camera-tile {
+    position: relative;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .camera-tile {
+        transition: box-shadow 0.4s;
+    }
+}
+
+.camera-tile.updated {
+    box-shadow: 0 0 0 2px var(--accent-color);
+}
+
+.camera-tile .event-thumb {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    padding: 0;
+    border-radius: 0;
+}
+
+.camera-tile .event-thumb:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: -2px;
+}
+
+.camera-play {
+    position: absolute;
+    top: 0.5rem;
+    right: 0.5rem;
+    width: 2.5rem;
+    height: 2.5rem;
+    padding: 0;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.6);
+    color: #fff;
+}
+
+.camera-play:hover {
+    background: var(--accent-color);
+    color: var(--accent-text);
+}
+
+.camera-name {
+    padding: 0.5rem 0.6rem 0;
+    color: var(--text-primary);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.camera-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.1rem 0.6rem;
+    white-space: nowrap;
+    min-height: 2rem;
+    padding: 0.2rem 0.6rem 0.4rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.camera-age {
+    margin-right: auto;
+}
+
+.camera-battery.low {
+    color: var(--text-alert);
+    font-weight: 500;
 }
 
 .event-item {
@@ -1590,6 +1677,12 @@ span.false {
 
     #events-list {
         grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    }
+
+    #station-overview {
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 0.75rem;
+        padding: 0.75rem;
     }
 
     #debug-panel {

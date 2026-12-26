@@ -311,4 +311,4 @@ function buildStorageProperties(storage) {
     return properties;
 }
 
-module.exports = { buildDeviceProperties, buildStorageProperties, maskCredentials };
+module.exports = { buildDeviceProperties, buildStorageProperties, maskCredentials, plainValue };

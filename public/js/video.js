@@ -30,6 +30,8 @@ let reconnectTimeout = null;        // Timeout handle for reconnection attempts
 let connectionCheckInterval = null; // Interval handle for connection health checks
 let streamStartTime = 0;            // When the stream was requested (ms)
 
+// H.264 High Profile Level 3.1 video + AAC-LC audio
+const VIDEO_MIME_TYPE = 'video/mp4; codecs="avc1.64001f, mp4a.40.2"';
 const VIDEO_START_TIMEOUT_MS = 35000;   // Time for the first picture (the server gives up after 30 s and tells why)
 
 // ============================================================================
@@ -68,6 +70,19 @@ function videoOnStartFailed(message) {
     if (isStreaming || reconnectTimeout) videoStopStream();   // also drops a reconnect the stream end has scheduled
     videoSetStatus('Start failed', 'disconnected');
     videoShowError(message || 'Live stream could not be started');
+}
+
+/**
+ * Live Stream Time Limit
+ * The server has ended the stream after LIVE_MAX_MINUTES: do not reconnect
+ * @param {number} minutes - Limit
+ */
+function videoOnTimeLimit(minutes) {
+    if (!isStreaming && !reconnectTimeout) return;   // only somebody else was watching
+    videoStopStream();
+    videoSetStatus('Time limit reached', 'disconnected');
+    // Not in the player: the snapshot of the ended stream replaces it right away
+    document.getElementById('toolbar-text').textContent = `Stopped after ${minutes} min (time limit)`;
 }
 
 /**
@@ -137,30 +152,32 @@ function videoStartStream(server, deviceSerial, view) {
     // Prevent starting multiple streams
     if (isStreaming) return;
 
+    // iPhones only have ManagedMediaSource (iOS 17.1 and newer)
+    const MediaSourceType = [window.MediaSource, window.ManagedMediaSource].find(type => type?.isTypeSupported(VIDEO_MIME_TYPE));
+    if (!MediaSourceType) {
+        videoOnStartFailed('This browser cannot play the live video.');
+        return;
+    }
+
     videoSetStatus('Connecting...', 'connecting');
     isStreaming = true;
     streamStartTime = Date.now();
     videoUpdateButtons(true);
 
     // Initialize Media Source Extensions (MSE)
-    if (!window.MediaSource && window.ManagedMediaSource) {
+    if (MediaSourceType !== window.MediaSource) {
         // WebKit won't open a managed source without an AirPlay alternative or this opt-out.
         video.disableRemotePlayback = true;
         // Safari needs inline, muted video to autoplay once the stream has buffered.
         video.playsInline = true;
         video.muted = true;
-        mediaSource = new window.ManagedMediaSource();
-    } else {
-        mediaSource = new MediaSource();
     }
+    mediaSource = new MediaSourceType();
     video.src = URL.createObjectURL(mediaSource);
 
     mediaSource.addEventListener('sourceopen', async () => {
         try {
-            // Create SourceBuffer for H.264 video + AAC audio
-            // Codec string: avc1.64001f = H.264 High Profile Level 3.1
-            //               mp4a.40.2 = AAC-LC audio
-            sourceBuffer = mediaSource.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+            sourceBuffer = mediaSource.addSourceBuffer(VIDEO_MIME_TYPE);
             sourceBuffer.mode = 'sequence';  // Sequential timestamp mode for live streaming
 
             // Set default playback rate (1.0 = real-time)
