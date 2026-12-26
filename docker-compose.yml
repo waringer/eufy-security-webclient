@@ -28,7 +28,8 @@ services:
       # OPTIONAL: other web sites that may use the API (comma separated)
       # ALLOWED_ORIGINS: https://dashboard.example.com
       # OPTIONAL: Intel GPU hardware acceleration (also enable the devices section below)
-      # HWACCEL: vaapi                   # none | vaapi
+      # HWACCEL: vaapi                   # none | vaapi (live video)
+      # RECORDING_HWACCEL: vaapi         # none | vaapi (event recordings)
       # LIBVA_DRIVER_NAME: i965          # only for older GPUs (e.g. Braswell, Haswell)
     # devices:
     #   - /dev/dri:/dev/dri

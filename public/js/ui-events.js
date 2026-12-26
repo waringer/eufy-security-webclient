@@ -414,12 +414,41 @@ function uiEventsResetRecording(event) {
 
 /**
  * Status line over the bottom of the image / video; hidden while empty
+ * @param {string} text - Text to show
+ * @param {boolean} [isError] - Show it as an error
+ * @param {number|null} [percent] - Shows a progress bar with this value
  */
-function uiEventsRecordingStatus(text, isError = false) {
+function uiEventsRecordingStatus(text, isError = false, percent = null) {
     const status = document.getElementById('event-popup-recording-status');
-    status.textContent = text;
+    document.getElementById('event-popup-recording-text').textContent = text;
     status.classList.toggle('error', isError);
     status.hidden = !text;
+
+    const bar = document.getElementById('event-popup-recording-progress');
+    bar.hidden = percent === null;
+    bar.value = percent || 0;
+}
+
+/**
+ * The server reports how far it is with a recording. Sent to all clients: only shown while this one waits for it.
+ * @param {Object} progress - { recordId, stage, percent } (percent is null if unknown)
+ */
+function uiEventsOnRecordingProgress(progress) {
+    const event = eventsShown[popupIndex];
+    if (!event || String(event.recordId) !== String(progress.recordId)) return;
+    if (!document.getElementById('event-popup-play').classList.contains('loading')) return;
+
+    const texts = {
+        waiting: 'Waiting for the station (other requests are running)…',
+        downloading: 'Step 1/2: Loading from the station…',
+        converting: 'Step 2/2: Converting to H.264…',
+        packing: 'Step 2/2: Preparing the video…'
+    };
+    const text = texts[progress.stage];
+    if (!text) return;
+
+    const percent = typeof progress.percent === 'number' ? progress.percent : null;
+    uiEventsRecordingStatus(percent === null ? text : `${text} ${percent} %`, false, percent);
 }
 
 /**
@@ -434,7 +463,7 @@ function uiEventsRecordingBusy(busy) {
 
 /**
  * Make sure the server holds the recording of an event. The first request waits until the station sent it,
- * so the state is shown while loading. A one-byte request: the file itself is fetched by the player / download.
+ * so the state is shown while loading (details: uiEventsOnRecordingProgress). A one-byte request: the file itself is fetched by the player / download.
  * @param {Object} event - Event of the popup
  * @returns {Promise<boolean>} True if the recording is available and the popup still shows the event
  */

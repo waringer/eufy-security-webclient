@@ -533,6 +533,10 @@ function eufyParseEventMessage(message) {
             uiDebugUpdateP2pPath(message.event);
             break;
 
+        case 'recording progress':  // Server fetches or converts the recording of an event
+            uiEventsOnRecordingProgress(message.event);
+            break;
+
         case 'stream_stopped_by_station':  // Livestream stopped by station
             // Handle livestream stopped by station (e.g., resolution change)
             if (message.event.serialNumber === uiGetDeviceSn()) {

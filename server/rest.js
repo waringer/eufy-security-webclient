@@ -366,10 +366,11 @@ function initRestServer() {
 
         // Whitelist of allowed configuration keys for security
         const allowedKeys = ['EUFY_CONFIG', 'TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
-            'HWACCEL', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
+            'HWACCEL', 'RECORDING_HWACCEL', 'RECORDING_PRESET', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
         // Log levels and hardware acceleration must be one of the known values
         const validValues = {
             HWACCEL: ['none', 'vaapi'],
+            RECORDING_HWACCEL: ['none', 'vaapi'],
             LOG_LEVEL: utils.LOG_LEVELS.map((_, level) => level),
             FFMPEG_LOG_LEVEL: utils.FFMPEG_LOG_LEVELS,
             SDK_LOG_LEVEL: utils.SDK_LOG_LEVELS
@@ -380,7 +381,7 @@ function initRestServer() {
             newConfig.CACHE_MAX_MB = utils.parseCacheLimit(newConfig.CACHE_MAX_MB, null);
             if (newConfig.CACHE_MAX_MB === null) invalid.push('CACHE_MAX_MB');
         }
-        for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES']) {
+        for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES', 'RECORDING_PRESET']) {
             if (!(key in newConfig)) continue;
             newConfig[key] = utils.parseTranscodingValue(key, newConfig[key]);
             if (newConfig[key] === undefined) invalid.push(key);
@@ -443,6 +444,9 @@ function initRestServer() {
 
             // A smaller event cache is cleaned up at once
             if (updatedFields.includes('CACHE_MAX_MB')) cache.applyConfig(CONFIG);
+
+            // Options of the event recordings apply to the next one, the live stream goes on
+            transcode.applyRecordingConfig(CONFIG);
 
             if (needsTranscodeRestart) {
                 utils.log('🔄 Restarting transcoding due to config changes', 'debug');

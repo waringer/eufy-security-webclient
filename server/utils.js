@@ -39,7 +39,8 @@ const SAFE_TRANSCODING_VALUES = {
     TRANSCODING_CRF: '23',
     VIDEO_SCALE: '1280:-2',
     FFMPEG_THREADS: '4',
-    FFMPEG_SHORT_KEYFRAMES: false
+    FFMPEG_SHORT_KEYFRAMES: false,
+    RECORDING_PRESET: 'veryfast'
 };
 const warnedValues = new Set();   // options already reported as invalid (the configuration is loaded often)
 
@@ -75,6 +76,8 @@ const DEFAULT_CONFIG = {
     FFMPEG_SHORT_KEYFRAMES: process.env.FFMPEG_SHORT_KEYFRAMES === 'true' || false,  // Use shorter GOP
     HWACCEL: process.env.HWACCEL || 'none',                                          // Hardware acceleration ('none' | 'vaapi')
     HWACCEL_DEVICE: process.env.HWACCEL_DEVICE || '/dev/dri/renderD128',             // VAAPI render device
+    RECORDING_HWACCEL: process.env.RECORDING_HWACCEL || 'none',                      // The same for the conversion of event recordings
+    RECORDING_PRESET: process.env.RECORDING_PRESET || 'veryfast',                    // libx264 preset for event recordings
     LOG_LEVEL: parseLogLevel(process.env.LOGGINGLEVEL, 2),                           // Server log level (0-4)
     FFMPEG_LOG_LEVEL: process.env.FFMPEG_MINLOGLEVEL || 'warning',                   // ffmpeg log level
     SDK_LOG_LEVEL: 'off',                                                            // Eufy SDK log level
@@ -264,7 +267,8 @@ function parseTranscodingValue(key, value) {
     const isNumber = (max) => /^\d{1,2}$/.test(text) && Number(text) <= max;
     switch (key) {
         case 'VIDEO_SCALE': return /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(text) ? text : undefined;   // empty = no scaling
-        case 'TRANSCODING_PRESET': return TRANSCODING_PRESETS.includes(text) ? text : undefined;
+        case 'TRANSCODING_PRESET':
+        case 'RECORDING_PRESET': return TRANSCODING_PRESETS.includes(text) ? text : undefined;
         case 'TRANSCODING_CRF': return isNumber(51) ? text : undefined;
         case 'FFMPEG_THREADS': return isNumber(64) ? text : undefined;                             // 0 = automatic
         default: return undefined;

@@ -48,6 +48,8 @@ const configFields = [
         check: (value) => uiConfigCheckNumber(value, 0, 64)
     },
     { key: 'FFMPEG_SHORT_KEYFRAMES', id: 'config-short-keyframes', effect: 'video' },
+    { key: 'RECORDING_HWACCEL', id: 'config-recording-hwaccel', fallback: 'none' },
+    { key: 'RECORDING_PRESET', id: 'config-recording-preset', fallback: 'veryfast' },   // also used when VAAPI fails: never disabled
     { key: 'CACHE_MAX_MB', id: 'config-cache-max-mb', check: (value) => uiConfigCheckNumber(value, 100, 1000000) },
     { key: 'LOG_LEVEL', id: 'config-log-level', fallback: 2 },
     { key: 'FFMPEG_LOG_LEVEL', id: 'config-ffmpeg-log-level', fallback: 'warning', effect: 'video' },

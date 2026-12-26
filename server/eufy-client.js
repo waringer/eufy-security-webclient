@@ -178,7 +178,8 @@ async function connect(eufyConfig) {
             getClient: () => eufyClient,
             getDevice: (sn) => devices.get(sn) || (eufyClient ? eufyClient.getDevice(sn) : null),
             getInfo: (sn) => deviceInfo.get(sn),
-            listDeviceSerials: () => Array.from(deviceInfo.keys())
+            listDeviceSerials: () => Array.from(deviceInfo.keys()),
+            onRecordingProgress: ({ deviceSn, ...progress }) => broadcastDeviceEvent('recording progress', deviceSn, progress)
         });
 
         const client = new sdk.EufyMega({

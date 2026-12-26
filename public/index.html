@@ -150,6 +150,7 @@
                 <nav id="config-nav" aria-label="Configuration sections">
                     <button type="button" data-section="account" aria-current="true">Account</button>
                     <button type="button" data-section="video">Video</button>
+                    <button type="button" data-section="recordings">Recordings</button>
                     <button type="button" data-section="storage">Storage</button>
                     <button type="button" data-section="logging">Logging</button>
                 </nav>
@@ -280,6 +281,43 @@
                             </div>
                         </div>
                     </section>
+                    <section class="config-section" data-section="recordings" aria-labelledby="config-title-recordings" hidden>
+                        <h3 id="config-title-recordings">Event recordings</h3>
+                        <div class="config-field" data-field="RECORDING_HWACCEL">
+                            <div class="config-label">
+                                <label for="config-recording-hwaccel">Hardware acceleration</label>
+                                <p class="config-hint" id="config-recording-hwaccel-hint">Converts H.265 recordings on an Intel GPU the server can access. If that fails, the software encoder is used.</p>
+                            </div>
+                            <div class="config-control">
+                                <select id="config-recording-hwaccel" aria-describedby="config-recording-hwaccel-hint config-recording-hwaccel-error">
+                                    <option value="none">None (software)</option>
+                                    <option value="vaapi">VAAPI (Intel GPU)</option>
+                                </select>
+                                <p class="config-error" id="config-recording-hwaccel-error" hidden></p>
+                            </div>
+                        </div>
+                        <div class="config-field" data-field="RECORDING_PRESET">
+                            <div class="config-label">
+                                <label for="config-recording-preset">Encoder preset</label>
+                                <p class="config-hint" id="config-recording-preset-hint">For the software encoder. Faster presets shorten the wait but make larger files.</p>
+                            </div>
+                            <div class="config-control">
+                                <select id="config-recording-preset" aria-describedby="config-recording-preset-hint config-recording-preset-error">
+                                    <option value="ultrafast">ultrafast</option>
+                                    <option value="superfast">superfast</option>
+                                    <option value="veryfast">veryfast</option>
+                                    <option value="faster">faster</option>
+                                    <option value="fast">fast</option>
+                                    <option value="medium">medium</option>
+                                    <option value="slow">slow</option>
+                                    <option value="slower">slower</option>
+                                    <option value="veryslow">veryslow</option>
+                                    <option value="placebo">placebo</option>
+                                </select>
+                                <p class="config-error" id="config-recording-preset-error" hidden></p>
+                            </div>
+                        </div>
+                    </section>
                     <section class="config-section" data-section="storage" aria-labelledby="config-title-storage" hidden>
                         <h3 id="config-title-storage">Storage</h3>
                         <div class="config-field" data-field="CACHE_MAX_MB">
@@ -390,7 +428,10 @@
                         <img id="event-popup-image" alt="">
                         <video id="event-popup-video" controls playsinline preload="auto" hidden></video>
                         <button id="event-popup-play" title="Play recording" aria-label="Play recording" hidden></button>
-                        <div id="event-popup-recording-status" hidden></div>
+                        <div id="event-popup-recording-status" hidden>
+                            <div id="event-popup-recording-text"></div>
+                            <progress id="event-popup-recording-progress" max="100" value="0" aria-labelledby="event-popup-recording-text" hidden></progress>
+                        </div>
                     </div>
                     <button id="event-popup-next" title="Next event (arrow right)">&#8250;</button>
                 </div>

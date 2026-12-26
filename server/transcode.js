@@ -12,6 +12,7 @@
 const { spawn } = require('child_process');
 const { PassThrough } = require('stream');
 const fs = require('fs');
+const readline = require('readline');
 const path = require('path');
 const eventEmitter = require('events');
 
@@ -650,29 +651,56 @@ function saveSnapshotToDisk() {
  * Turns the elementary streams of a downloaded station recording into a browser playable MP4 file.
  * H.264 video is copied; H.265 is transcoded to H.264, because browsers play HEVC in MP4 only partly
  * (and the SDK reports decode errors with the hvc1 tag). ADTS AAC audio is copied.
+ * With RECORDING_HWACCEL = vaapi the GPU converts the video in full resolution; if that fails (no GPU, unsupported
+ * profile or size) libx264 does it.
  * @param {Object} opts
  * @param {string} opts.videoFile - Annex-B video file
  * @param {string} [opts.codec] - 'h264' | 'h265' (default h264)
  * @param {string} [opts.audioFile] - ADTS AAC file, omitted when the recording has no audio
  * @param {number} [opts.fps] - Frame rate from the camera's stamps
  * @param {string} opts.outFile - MP4 file to write
- * @returns {Promise<void>} Resolves when ffmpeg exited with 0
+ * @param {number} [opts.durationMs] - Length of the recording, needed for onProgress
+ * @param {Function} [opts.onProgress] - Called with the percentage done
+ * @returns {Promise<string>} Encoder that was used: 'h264_vaapi', 'libx264' or 'copy'
  */
-function muxRecording({ videoFile, codec, audioFile, fps, outFile }) {
+async function muxRecording(opts) {
+    if (opts.codec !== 'h265') return runRecordingFfmpeg(opts, 'copy');
+    if (CONFIG.RECORDING_HWACCEL === 'vaapi') {
+        try {
+            return await runRecordingFfmpeg(opts, 'h264_vaapi');
+        } catch (error) {
+            utils.log(`⚠️ VAAPI could not convert the recording, using libx264: ${error.message}`, 'warn');
+        }
+    }
+    return runRecordingFfmpeg(opts, 'libx264');
+}
+
+/**
+ * Run ffmpeg for a recording
+ * @param {Object} opts - Options of muxRecording()
+ * @param {string} encoder - 'h264_vaapi', 'libx264' or 'copy'
+ * @returns {Promise<string>} The encoder; rejects with the output of ffmpeg if it fails
+ */
+function runRecordingFfmpeg({ videoFile, codec, audioFile, fps, outFile, durationMs, onProgress }, encoder) {
+    const withProgress = !!onProgress && durationMs > 0;
     const hevc = codec === 'h265';
+    const vaapi = encoder === 'h264_vaapi';
     const rate = fps > 0 && fps <= 120 ? String(Math.round(fps * 100) / 100) : '15';
     const args = [
         '-loglevel', 'error',
+        ...(withProgress ? ['-nostats', '-progress', 'pipe:1'] : []),
         '-y',
+        // Decode, convert and encode on the GPU, as for the live stream
+        ...(vaapi ? ['-hwaccel', 'vaapi', '-hwaccel_device', CONFIG.HWACCEL_DEVICE, '-hwaccel_output_format', 'vaapi'] : []),
         '-r', rate,                        // the rate must come before -i, ffmpeg ignores -framerate here
         '-f', hevc ? 'hevc' : 'h264',
         '-i', videoFile,
         ...(audioFile ? ['-f', 'aac', '-i', audioFile] : []),
         '-map', '0:v',
         ...(audioFile ? ['-map', '1:a?'] : []),
-        ...(hevc
-            ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-threads', String(CONFIG.FFMPEG_THREADS || 0)]
-            : ['-c:v', 'copy']),
+        '-c:v', encoder,
+        ...(vaapi ? ['-vf', 'scale_vaapi=format=nv12', '-noautoscale', '-rc_mode', 'CQP', '-qp', '23', '-bf', '0', '-profile:v', 'main'] : []),
+        ...(encoder === 'libx264' ? ['-preset', CONFIG.RECORDING_PRESET, '-crf', '23', '-pix_fmt', 'yuv420p', '-threads', String(CONFIG.FFMPEG_THREADS || 0)] : []),
         ...(audioFile ? ['-c:a', 'copy', '-bsf:a', 'aac_adtstoasc'] : []),
         '-movflags', '+faststart',
         '-f', 'mp4',
@@ -680,22 +708,38 @@ function muxRecording({ videoFile, codec, audioFile, fps, outFile }) {
     ];
 
     return new Promise((resolve, reject) => {
-        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        const proc = spawn('ffmpeg', args, { stdio: ['ignore', withProgress ? 'pipe' : 'ignore', 'pipe'] });
+        if (withProgress) {
+            // Lines "key=value"; the time is "N/A" until the first frame is written
+            readline.createInterface({ input: proc.stdout }).on('line', (line) => {
+                const match = /^out_time_us=(\d+)$/.exec(line.trim());
+                if (match) onProgress(Number(match[1]) / 10 / durationMs);
+            });
+        }
         let stderr = '';
         proc.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-2000); });
         proc.on('error', reject);
         proc.on('close', (code) => {
-            if (code === 0) return resolve();
-            utils.log(`❌ ffmpeg could not mux the recording (exit ${code}): ${stderr.trim()}`, 'error');
-            reject(new Error(`ffmpeg exited with ${code}`));
+            if (code === 0) return resolve(encoder);
+            reject(new Error(`ffmpeg (${encoder}) exited with ${code}: ${stderr.trim()}`));
         });
     });
+}
+
+/**
+ * Take over the options for recordings of a changed configuration. They apply to the next recording,
+ * a running live stream is not restarted.
+ * @param {Object} config - Configuration with RECORDING_HWACCEL / RECORDING_PRESET
+ */
+function applyRecordingConfig(config) {
+    CONFIG = { ...CONFIG, RECORDING_HWACCEL: config.RECORDING_HWACCEL, RECORDING_PRESET: config.RECORDING_PRESET };
 }
 
 module.exports = {
     // Core functions
     initTranscode,
     muxRecording,
+    applyRecordingConfig,
     startTranscoding,
     stopTranscoding,
     handleVideoData,

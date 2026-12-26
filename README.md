@@ -87,7 +87,7 @@ The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions 
 |-----|---------|
 | `latest` | Newest release |
 | `X.Y` (e.g. `0.8`) | Newest release of this version line |
-| `X.Y.Z` (e.g. `0.8.2`) | Exactly this release |
+| `X.Y.Z` (e.g. `0.8.3`) | Exactly this release |
 
 The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
 
@@ -155,6 +155,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
   "FFMPEG_THREADS": "4",
   "FFMPEG_SHORT_KEYFRAMES": false,
   "HWACCEL": "none",
+  "RECORDING_HWACCEL": "none",
+  "RECORDING_PRESET": "veryfast",
   "LOG_LEVEL": 2,
   "FFMPEG_LOG_LEVEL": "warning",
   "SDK_LOG_LEVEL": "off",
@@ -175,7 +177,9 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | VIDEO_SCALE             | 1280:-2                | Video scaling `width:height` (`-2` = keep the aspect ratio, empty = no scaling). Only plain numbers, no ffmpeg expressions like `iw/2` |
 | FFMPEG_THREADS          | 4                      | Number of ffmpeg threads (0-64, 0 = automatic) |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
-| HWACCEL                 | none                   | Hardware acceleration: `none` (libx264) or `vaapi` (Intel GPU, see below) |
+| HWACCEL                 | none                   | Hardware acceleration of the live video: `none` (libx264) or `vaapi` (Intel GPU, see below) |
+| RECORDING_HWACCEL       | none                   | The same for the conversion of H.265 event recordings to H.264 |
+| RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
 | LOG_LEVEL               | 2 (or `LOGGINGLEVEL`)  | Server log level (0=error, 1=warn, 2=info, 3=debug, 4=trace; 4 also writes a detailed ffmpeg log to `data/ffmpeg-logs`, at most 50 MB) |
 | FFMPEG_LOG_LEVEL        | warning (or `FFMPEG_MINLOGLEVEL`) | ffmpeg log level (quiet ... trace) |
 | SDK_LOG_LEVEL           | off                    | Eufy SDK log level (off, error, warn, info, debug) |
@@ -191,7 +195,9 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | VIDEO_SCALE             | 1280:-2                | ffmpeg video scaling |
 | FFMPEG_THREADS          | 4                      | Number of ffmpeg threads |
 | FFMPEG_SHORT_KEYFRAMES  | false                  | Use short keyframes (true/false) |
-| HWACCEL                 | none                   | Hardware acceleration (`none` / `vaapi`) |
+| HWACCEL                 | none                   | Hardware acceleration of the live video (`none` / `vaapi`) |
+| RECORDING_HWACCEL       | none                   | Hardware acceleration of the conversion of event recordings (`none` / `vaapi`) |
+| RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
 | HWACCEL_DEVICE          | /dev/dri/renderD128    | VAAPI render device |
 | LIBVA_DRIVER_NAME       | (auto)                 | VAAPI driver; set `i965` for older Intel GPUs (e.g. Braswell, Haswell) |
 | FFMPEG_MINLOGLEVEL      | warning                | Initial ffmpeg log level; `FFMPEG_LOG_LEVEL` in the configuration takes precedence |
@@ -218,6 +224,8 @@ On weak CPUs (e.g. Celeron/Atom without AVX) decoding the H.265 stream of the ca
 
 With VAAPI, `TRANSCODING_CRF` is used as constant quantizer (`-qp`); `TRANSCODING_PRESET` and `FFMPEG_THREADS` have no effect. The Docker image contains the Intel drivers (x86_64 only).
 
+Event recordings have their own setting: `RECORDING_HWACCEL=vaapi` converts H.265 recordings on the GPU, in full resolution. If the GPU cannot do it, the server logs a warning and converts with libx264 (`RECORDING_PRESET`, `FFMPEG_THREADS`). The server log names the encoder that was used. A change applies to the next recording that is not cached yet and does not interrupt the live video.
+
 Tested with a Celeron N3150 (Braswell, i965 driver): `VIDEO_SCALE` `1152:-2` (half the camera resolution) runs with low CPU load.
 
 
@@ -235,7 +243,7 @@ Tested with a Celeron N3150 (Braswell, i965 driver): `VIDEO_SCALE` `1152:-2` (ha
 5. Use the control buttons or keyboard shortcuts for PTZ and presets. On narrow screens, pan and tilt buttons are shown below the picture (beside it in landscape): a tap moves the camera one step, holding a button repeats it
    - **Lens**: a camera that can stream its lenses separately has a lens selection in the toolbar. All viewers of a camera share one stream, so the lens cannot be changed while somebody else is watching
    - **Calibrate**: calibrates the pan and tilt motors (only shown for cameras that support it, the camera moves)
-6. Click ⚙ to adjust the configuration (account, video, storage, logging) in real-time (if available). Only changed settings are sent; the dialog tells beforehand when saving restarts a running video or reconnects to the Eufy Cloud
+6. Click ⚙ to adjust the configuration (account, video, recordings, storage, logging) in real-time (if available). Only changed settings are sent; the dialog tells beforehand when saving restarts a running video or reconnects to the Eufy Cloud
 7. Use the theme toggle button (🔆/🌙) to switch between light and dark mode
 8. Use the "Live" / "Events" switch in the toolbar to change between the live view and the event list ("Debug" is added in debug mode)
 
@@ -271,7 +279,7 @@ The "Events" view shows the events of the selected camera that are stored on its
 - **One day at a time**: step a day or a week back and forth, jump to today or reload the list
 - **Each event** shows its thumbnail, start time, duration and what was detected, e.g. `Person, Pet` or `Person (Alex)` for a recognised person
 - **Click an event** to open its image in a popup; the detection pictures (the parts of the image the AI recognised something in) are shown below it. The arrow keys or the buttons step through the events of the day, Escape closes the popup
-- **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves it as MP4. The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4
+- **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves it as MP4. The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4. Meanwhile the popup shows what the server is doing (waiting for other requests of the station, loading, converting H.265 to H.264) and how far it is; the server log tells how long each step took
 - **Live update**: while the list of today is shown, it reloads in the background when a new event of that camera arrives (several times, because the station completes an event only after its recording has ended)
 
 The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings` (H.265 recordings are converted to H.264 so every browser can play them).
@@ -322,6 +330,7 @@ The server provides a JSON-based WebSocket API at `ws://localhost:3001/api` for:
 - State of the Eufy login: part of the `start_listening` result (`unconfigured`, `connecting`, `captcha`, `2fa`, `ok`, `error`), changes are sent as events (`login state`, `captcha request`, `verify code request`, `login ok`, `login error`). The devices are listed once it is `ok`; until then device commands fail with `Not connected to Eufy`
 - Start the Eufy login over after an error or for a new captcha / 2FA code (`driver.connect`)
 - P2P connection of each station, direct or via relay (`driver.get_p2p_status`, changes are sent as `p2p path` event)
+- Progress of a recording the server prepares for `/event-video`: event `recording progress` with `recordId`, `stage` (`waiting`, `downloading`, `converting`, `packing`) and `percent` (`null` if unknown)
 - Server log (`log.subscribe` sends the buffered entries and then every new one, `log.unsubscribe` stops it)
 
 See [server/ws-api.js](server/ws-api.js) and the command handlers in [server/eufy-client.js](server/eufy-client.js) for details.

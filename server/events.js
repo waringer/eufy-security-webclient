@@ -31,9 +31,16 @@ const MAX_LOOKBACK_DAYS = 7;
 const REQUEST_DEADLINE_MS = 60000;      // a whole event list request, waiting in the station queue included
 const STALE_SESSION_TIMEOUTS = 2;       // unanswered database queries in a row after which the session is dropped
 const RECORDING_DEADLINE_MS = 180000;   // a whole recording download, waiting in the station queue included
+const PROGRESS_INTERVAL_MS = 500;       // shortest time between two progress reports of the same stage
 const STORAGE_TIMEOUT_MS = 15000;       // storage report of a HomeBase 3
 const STORAGE_CACHE_MS = 60000;         // how long a storage report is reused
 const STORAGE_STATION_MODEL = 'T8030';  // the only station with a storage report (HomeBase 3)
+
+// Frames of a recording transfer (eufy-sdk: src/transport/p2p/recording-download.ts)
+const CMD_VIDEO_FRAME = 1300;
+const RECORDING_DATA_TYPE = 3;          // live video uses another data type
+const VIDEO_HEADER_BYTES = 22;
+const VIDEO_STAMP_OFFSET = 0x0e;        // u48 LE, time stamp in ms
 
 // detection_type bits of a crop picture row. Person (face / body), vehicle, pet and sound were compared with the app,
 // crying and package are taken from bropat/eufy-security-client (FilterDetectType) and are not verified.
@@ -42,20 +49,20 @@ const DETECTION_BITS = [[1, 'person'], [2, 'person'], [4, 'vehicle'], [8, 'pet']
 const { THUMB_DIR, CROP_DIR, RECORDING_DIR } = cache;   // size limited by the cache module
 const PICTURE_DIR = path.join(utils.dataDir, 'event-pictures');
 
-let ctx = null;                       // { getClient(), getDevice(sn), getInfo(sn), listDeviceSerials() }
+let ctx = null;                       // { getClient(), getDevice(sn), getInfo(sn), listDeviceSerials(), onRecordingProgress(progress) }
 const queues = new Map();             // station serial -> promise chain (one P2P request at a time)
 const queued = new Map();             // station serial -> number of requests queued or running
 const timeoutsInRow = new Map();      // station serial -> unanswered database queries in a row
 const refreshes = new Map();          // device serial -> running refreshLatestEventPicture()
-const eventIndex = new Map();         // recordId -> { stationSn, deviceSn, thumbPath, storagePath, cipherId, cipherUserId }
+const eventIndex = new Map();         // recordId -> { stationSn, deviceSn, thumbPath, storagePath, durationSec, cipherId, cipherUserId }
 const cropIndex = new Map();          // pictureId -> { stationSn, deviceSn, cropPath }
 const lastRecordByDevice = new Map(); // device serial -> record id of the last picture taken from the station
-const downloads = new Map();          // recordId -> running recording download
+const downloads = new Map();          // recordId -> running recording download { promise, progress }
 const storageReports = new Map();     // station serial -> { time, report: Promise<StationStorage> }
 
 /**
  * Initialize with accessors of the Eufy client module
- * @param {Object} context - { getClient, getDevice, getInfo, listDeviceSerials }
+ * @param {Object} context - { getClient, getDevice, getInfo, listDeviceSerials, onRecordingProgress }
  */
 function init(context) {
     ctx = context;
@@ -352,11 +359,13 @@ async function getEvents(deviceSn, date) {
     const events = rows
         .filter(row => row.device_sn === deviceSn && String(row.start_time).slice(0, 10).replace(/-/g, '') === day)
         .map(row => {
+            const durationSec = Math.max(0, Math.round((new Date(row.end_time) - new Date(row.start_time)) / 1000));
             eventIndex.set(String(row.record_id), {
                 stationSn,
                 deviceSn: row.device_sn,
                 thumbPath: row.thumb_path,
                 storagePath: row.storage_path,
+                durationSec,
                 cipherId: Number(row.cipher_id) || 0,
                 cipherUserId: row.account ? String(row.account) : undefined
             });
@@ -367,7 +376,7 @@ async function getEvents(deviceSn, date) {
                 deviceSn: row.device_sn,
                 start: row.start_time,
                 end: row.end_time,
-                durationSec: Math.max(0, Math.round((new Date(row.end_time) - new Date(row.start_time)) / 1000)),
+                durationSec,
                 triggerType: row.trigger_type,
                 ...describeDetections(eventCrops, persons),
                 size: row.folder_size,
@@ -550,19 +559,95 @@ function getRecording(recordId) {
     if (!entry || !entry.storagePath) return Promise.resolve(null);
 
     const running = downloads.get(id);
-    if (running) return running;
+    if (running) {
+        ctx.onRecordingProgress(running.progress);   // for the client that joined
+        return running.promise;
+    }
 
-    const download = downloadRecording(id, entry, file).finally(() => downloads.delete(id));
+    const download = {
+        progress: { deviceSn: entry.deviceSn, recordId: id, stage: 'waiting', percent: null },
+        reportedAt: 0,
+        reportTimer: undefined
+    };
     downloads.set(id, download);
-    return download;
+    download.promise = downloadRecording(id, entry, file, (stage, percent) => reportProgress(download, stage, percent))
+        .finally(() => {
+            clearTimeout(download.reportTimer);
+            downloads.delete(id);
+        });
+    return download.promise;
+}
+
+/**
+ * Report the progress of a recording download: a new stage at once, a new percentage every PROGRESS_INTERVAL_MS at most
+ * @param {Object} download - Entry of downloads
+ * @param {string} stage - 'waiting' (other requests of the station run), 'downloading', 'converting' (H.265 to H.264)
+ *                         or 'packing' (H.264 is only copied)
+ * @param {number|null} [percent] - Progress of the stage, null if unknown
+ */
+function reportProgress(download, stage, percent = null) {
+    // A request that expired in the queue may still start later: nobody waits for it any more
+    if (downloads.get(download.progress.recordId) !== download) return;
+
+    const value = Number.isFinite(percent) ? Math.min(99, Math.max(0, Math.floor(percent))) : null;
+    const last = download.progress;
+    const now = Date.now();
+    clearTimeout(download.reportTimer);   // replaced by this report
+    if (download.reportedAt && stage === last.stage) {
+        if (value === last.percent) return;
+        const wait = download.reportedAt + PROGRESS_INTERVAL_MS - now;
+        if (wait > 0) {
+            // Too early: report it later, it may be the last one of the stage
+            download.reportTimer = setTimeout(() => reportProgress(download, stage, percent), wait);
+            return;
+        }
+    }
+
+    download.progress = { ...last, stage, percent: value };
+    download.reportedAt = now;
+    ctx.onRecordingProgress(download.progress);
+}
+
+/**
+ * Follow a recording transfer. The SDK reports no progress, so this reads the time stamps of the video frames
+ * that arrive on the P2P session and compares them with the duration of the event.
+ * Only for display: without session or duration the download runs without percentage.
+ * @param {Object} entry - Entry of eventIndex
+ * @param {number} deadline - Time stamp (ms) by which the session must be connected
+ * @param {Function} onPercent - Called with the percentage
+ * @returns {Promise<Function>} Stops following
+ */
+async function followTransfer(entry, deadline, onPercent) {
+    if (!entry.durationSec) return () => { };
+
+    let session;
+    try {
+        ({ session } = await getStationSession(entry.deviceSn, deadline));
+    } catch (error) {
+        utils.log(`No progress of the recording download: ${error.message}`, 'debug');
+        return () => { };
+    }
+
+    let firstStamp;
+    const onData = (frame) => {
+        if (frame.commandId !== CMD_VIDEO_FRAME || frame.dataType !== RECORDING_DATA_TYPE) return;
+        if (!frame.raw || frame.raw.length < VIDEO_HEADER_BYTES) return;
+        const stamp = frame.raw.readUIntLE(VIDEO_STAMP_OFFSET, 6);
+        if (firstStamp === undefined) firstStamp = stamp;
+        onPercent((stamp - firstStamp) / (entry.durationSec * 10));
+    };
+    session.on('data', onData);
+    return () => session.off('data', onData);
 }
 
 /**
  * Download one recording from the station (in the station's queue) and mux it to MP4
+ * @param {Function} report - Called with (stage, percent), see reportProgress
  */
-async function downloadRecording(id, entry, file) {
+async function downloadRecording(id, entry, file, report) {
     const camera = await recordingCamera(entry.deviceSn);
     if (!camera) return null;
+    report('waiting');
 
     // Recording name: file name without folder and extension; a HomeBase 2 cipher id above 24 bits resolves via its low byte
     const recording = path.posix.parse(entry.storagePath).name;
@@ -573,19 +658,30 @@ async function downloadRecording(id, entry, file) {
     const deadline = Date.now() + RECORDING_DEADLINE_MS;
 
     utils.log(`🎞️ Downloading recording ${recording} of ${entry.deviceSn}`, 'debug');
-    const started = Date.now();
+    const queuedAt = Date.now();
+    let started = queuedAt;
     const clip = await withDeadline(
-        enqueue(entry.stationSn, () => camera.downloadRecording({
-            recording,
-            cipherId,
-            cipherUserId: entry.cipherUserId,
-            storagePath,
-            signal: AbortSignal.timeout(Math.max(1, deadline - Date.now()))
-        }), deadline),
+        enqueue(entry.stationSn, async () => {
+            started = Date.now();
+            report('downloading');
+            const stopFollowing = await followTransfer(entry, deadline, percent => report('downloading', percent));
+            try {
+                return await camera.downloadRecording({
+                    recording,
+                    cipherId,
+                    cipherUserId: entry.cipherUserId,
+                    storagePath,
+                    signal: AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+                });
+            } finally {
+                stopFollowing();
+            }
+        }, deadline),
         deadline, `station ${entry.stationSn} busy, no recording within ${RECORDING_DEADLINE_MS / 1000}s`);
     utils.log(`🎞️ Recording ${recording} of ${entry.deviceSn}: ${clip.codec || 'unknown codec'}, ${clip.frames} frames ` +
         `(${clip.missingFrames} missing), ${Math.round(clip.durationMs / 1000)}s @ ${Math.round(clip.fps)}fps, ` +
-        `${clip.audio ? 'with' : 'no'} audio, downloaded in ${Math.round((Date.now() - started) / 1000)}s`, 'info');
+        `${clip.audio ? 'with' : 'no'} audio, downloaded in ${Math.round((Date.now() - started) / 1000)}s ` +
+        `after waiting ${Math.round((started - queuedAt) / 1000)}s`, 'info');
 
     fs.mkdirSync(RECORDING_DIR, { recursive: true });
     const videoFile = path.join(RECORDING_DIR, `${id}.video.tmp`);
@@ -594,8 +690,16 @@ async function downloadRecording(id, entry, file) {
     try {
         fs.writeFileSync(videoFile, clip.video);
         if (audioFile) fs.writeFileSync(audioFile, clip.audio);
-        await transcode.muxRecording({ videoFile, codec: clip.codec, audioFile, fps: clip.fps, outFile: tmpFile });
+        const convert = clip.codec === 'h265';
+        report(convert ? 'converting' : 'packing');
+        const muxStarted = Date.now();
+        const encoder = await transcode.muxRecording({
+            videoFile, codec: clip.codec, audioFile, fps: clip.fps, outFile: tmpFile,
+            durationMs: clip.durationMs,
+            onProgress: convert ? percent => report('converting', percent) : undefined
+        });
         fs.renameSync(tmpFile, file);   // never serve a half written file
+        utils.log(`🎞️ Recording ${recording} of ${entry.deviceSn} ${convert ? `converted to H.264 (${encoder})` : 'packed'} in ${((Date.now() - muxStarted) / 1000).toFixed(1)}s`, 'info');
     } finally {
         for (const tmp of [videoFile, audioFile, tmpFile]) {
             if (tmp) fs.rmSync(tmp, { force: true });
