@@ -57,7 +57,7 @@ const refreshes = new Map();          // device serial -> running refreshLatestE
 const eventIndex = new Map();         // recordId -> { stationSn, deviceSn, thumbPath, storagePath, durationSec, cipherId, cipherUserId }
 const cropIndex = new Map();          // pictureId -> { stationSn, deviceSn, cropPath }
 const lastRecordByDevice = new Map(); // device serial -> record id of the last picture taken from the station
-const downloads = new Map();          // recordId -> running recording download { promise, progress }
+const downloads = new Map();          // recordId -> recording being downloaded / converted, see getRecording()
 const storageReports = new Map();     // station serial -> { time, report: Promise<StationStorage> }
 
 /**
@@ -544,45 +544,75 @@ async function recordingCamera(deviceSn) {
 }
 
 /**
+ * Files a recording is cached in: <id>.h264.mp4 / <id>.h265.mp4 hold the original of the station, <id>.mp4 the
+ * H.264 version of an H.265 recording (up to version 0.8.2 also the original of H.264 recordings)
+ * @param {string} id - Record id
+ */
+function recordingFiles(id) {
+    const existing = (suffix) => {
+        const file = path.join(RECORDING_DIR, `${id}${suffix}`);
+        return fs.existsSync(file) ? file : null;
+    };
+    return { h264: existing('.h264.mp4'), h265: existing('.h265.mp4'), converted: existing('.mp4') };
+}
+
+/**
  * Recording of an event as MP4 file, cached on disk. Only event ids from a list this server delivered
  * (or already cached) are served: the station path never comes from the client.
  * @param {string} recordId - Record id
+ * @param {boolean} [original] - True for the video as the camera recorded it (H.265 or H.264), else H.264,
+ *                               which every browser plays
  * @returns {Promise<string|null>} Path of the MP4 file or null if the event is unknown / has no recording.
  *          Rejects with the SDK's RecordingDownloadError (reason) when the station delivers no recording.
  */
-function getRecording(recordId) {
+async function getRecording(recordId, original = false) {
     const id = String(recordId);
-    const file = path.join(RECORDING_DIR, `${id}.mp4`);
-    if (fs.existsSync(file)) return Promise.resolve(file);
+    const files = recordingFiles(id);
+    const cached = files.h264 || (original ? files.h265 : files.converted);
+    if (cached) return cached;
 
     const entry = eventIndex.get(id);
-    if (!entry || !entry.storagePath) return Promise.resolve(null);
+    const onStation = !!entry && !!entry.storagePath;
+    if (!onStation && !files.h265) return files.converted;   // the original is out of reach
 
-    const running = downloads.get(id);
-    if (running) {
-        ctx.onRecordingProgress(running.progress);   // for the client that joined
-        return running.promise;
+    let job = downloads.get(id);
+    if (job) {
+        ctx.onRecordingProgress(job.progress);   // for the client that joined
+    } else {
+        job = {
+            progress: { deviceSn: entry ? entry.deviceSn : null, recordId: id, stage: 'waiting', percent: null },
+            reportedAt: 0,
+            reportTimer: undefined,
+            waiting: 0,
+            source: undefined,      // promise of the original
+            converted: undefined    // promise of the H.264 version
+        };
+        downloads.set(id, job);
     }
 
-    const download = {
-        progress: { deviceSn: entry.deviceSn, recordId: id, stage: 'waiting', percent: null },
-        reportedAt: 0,
-        reportTimer: undefined
-    };
-    downloads.set(id, download);
-    download.promise = downloadRecording(id, entry, file, (stage, percent) => reportProgress(download, stage, percent))
-        .finally(() => {
-            clearTimeout(download.reportTimer);
+    job.waiting++;
+    try {
+        const report = (stage, percent) => reportProgress(job, stage, percent);
+        if (!job.source) job.source = files.h265 ? Promise.resolve({ file: files.h265, codec: 'h265' }) : downloadRecording(id, entry, report);
+        const source = await job.source;
+        if (!source) return null;
+        if (original || source.codec !== 'h265') return source.file;
+
+        if (!job.converted) job.converted = convertRecording(id, source, entry, report);
+        return await job.converted;
+    } finally {
+        if (--job.waiting === 0) {
+            clearTimeout(job.reportTimer);
             downloads.delete(id);
-        });
-    return download.promise;
+        }
+    }
 }
 
 /**
  * Report the progress of a recording download: a new stage at once, a new percentage every PROGRESS_INTERVAL_MS at most
  * @param {Object} download - Entry of downloads
  * @param {string} stage - 'waiting' (other requests of the station run), 'downloading', 'converting' (H.265 to H.264)
- *                         or 'packing' (H.264 is only copied)
+ *                         or 'packing' (into the MP4 file)
  * @param {number|null} [percent] - Progress of the stage, null if unknown
  */
 function reportProgress(download, stage, percent = null) {
@@ -641,10 +671,11 @@ async function followTransfer(entry, deadline, onPercent) {
 }
 
 /**
- * Download one recording from the station (in the station's queue) and mux it to MP4
+ * Download one recording from the station (in the station's queue) and pack it into an MP4 file, video unchanged
  * @param {Function} report - Called with (stage, percent), see reportProgress
+ * @returns {Promise<{file: string, codec: string, durationMs: number}|null>} Null if the device offers no download
  */
-async function downloadRecording(id, entry, file, report) {
+async function downloadRecording(id, entry, report) {
     const camera = await recordingCamera(entry.deviceSn);
     if (!camera) return null;
     report('waiting');
@@ -678,7 +709,7 @@ async function downloadRecording(id, entry, file, report) {
             }
         }, deadline),
         deadline, `station ${entry.stationSn} busy, no recording within ${RECORDING_DEADLINE_MS / 1000}s`);
-    utils.log(`🎞️ Recording ${recording} of ${entry.deviceSn}: ${clip.codec || 'unknown codec'}, ${clip.frames} frames ` +
+    utils.log(`🎞️ Recording ${id} (${recording}) of ${entry.deviceSn}: ${clip.codec || 'unknown codec'}, ${clip.frames} frames ` +
         `(${clip.missingFrames} missing), ${Math.round(clip.durationMs / 1000)}s @ ${Math.round(clip.fps)}fps, ` +
         `${clip.audio ? 'with' : 'no'} audio, downloaded in ${Math.round((Date.now() - started) / 1000)}s ` +
         `after waiting ${Math.round((started - queuedAt) / 1000)}s`, 'info');
@@ -687,23 +718,48 @@ async function downloadRecording(id, entry, file, report) {
     const videoFile = path.join(RECORDING_DIR, `${id}.video.tmp`);
     const audioFile = clip.audio && clip.audio.length > 0 ? path.join(RECORDING_DIR, `${id}.audio.tmp`) : undefined;
     const tmpFile = path.join(RECORDING_DIR, `${id}.tmp.mp4`);
+    const codec = clip.codec === 'h265' ? 'h265' : 'h264';
+    const file = path.join(RECORDING_DIR, `${id}.${codec}.mp4`);
     try {
         fs.writeFileSync(videoFile, clip.video);
         if (audioFile) fs.writeFileSync(audioFile, clip.audio);
-        const convert = clip.codec === 'h265';
-        report(convert ? 'converting' : 'packing');
-        const muxStarted = Date.now();
-        const encoder = await transcode.muxRecording({
-            videoFile, codec: clip.codec, audioFile, fps: clip.fps, outFile: tmpFile,
-            durationMs: clip.durationMs,
-            onProgress: convert ? percent => report('converting', percent) : undefined
-        });
+        report('packing');
+        await transcode.packRecording({ videoFile, codec, audioFile, fps: clip.fps, outFile: tmpFile });
         fs.renameSync(tmpFile, file);   // never serve a half written file
-        utils.log(`🎞️ Recording ${recording} of ${entry.deviceSn} ${convert ? `converted to H.264 (${encoder})` : 'packed'} in ${((Date.now() - muxStarted) / 1000).toFixed(1)}s`, 'info');
     } finally {
         for (const tmp of [videoFile, audioFile, tmpFile]) {
             if (tmp) fs.rmSync(tmp, { force: true });
         }
+    }
+
+    cache.added('recordings', fs.statSync(file).size);
+    return { file, codec, durationMs: clip.durationMs };
+}
+
+/**
+ * Convert an H.265 recording to H.264 for the browser
+ * @param {string} id - Record id
+ * @param {Object} source - { file, durationMs? } of the original
+ * @param {Object} [entry] - Entry of eventIndex, for the duration of an original from the cache
+ * @param {Function} report - Called with (stage, percent), see reportProgress
+ * @returns {Promise<string>} Path of the MP4 file
+ */
+async function convertRecording(id, source, entry, report) {
+    const file = path.join(RECORDING_DIR, `${id}.mp4`);
+    const tmpFile = path.join(RECORDING_DIR, `${id}.tmp.mp4`);
+    report('converting');
+    const started = Date.now();
+    try {
+        const encoder = await transcode.convertRecording({
+            inFile: source.file,
+            outFile: tmpFile,
+            durationMs: source.durationMs || (entry ? entry.durationSec * 1000 : 0),
+            onProgress: percent => report('converting', percent)
+        });
+        fs.renameSync(tmpFile, file);   // never serve a half written file
+        utils.log(`🎞️ Recording ${id} converted to H.264 (${encoder}) in ${((Date.now() - started) / 1000).toFixed(1)}s`, 'info');
+    } finally {
+        fs.rmSync(tmpFile, { force: true });
     }
 
     cache.added('recordings', fs.statSync(file).size);

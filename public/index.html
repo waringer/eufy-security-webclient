@@ -283,6 +283,38 @@
                     </section>
                     <section class="config-section" data-section="recordings" aria-labelledby="config-title-recordings" hidden>
                         <h3 id="config-title-recordings">Event recordings</h3>
+                        <p class="config-hint">For H.265 recordings, which are converted for the browser. Changes apply to recordings that were not played yet.</p>
+                        <div class="config-field" data-field="RECORDING_SCALE">
+                            <div class="config-label">
+                                <label for="config-recording-scale">Resolution</label>
+                                <p class="config-hint" id="config-recording-scale-hint">Size for playing in the browser. Smaller is converted faster. The download is always the original.</p>
+                            </div>
+                            <div class="config-control">
+                                <select id="config-recording-scale" aria-describedby="config-recording-scale-hint config-recording-scale-error">
+                                    <option value="">Original size</option>
+                                    <option value="1920:-2">1920 px wide</option>
+                                    <option value="1280:-2">1280 px wide</option>
+                                    <option value="960:-2">960 px wide</option>
+                                    <option value="640:-2">640 px wide</option>
+                                    <option value="custom">Custom</option>
+                                </select>
+                                <input type="text" id="config-recording-scale-custom" placeholder="1280:-2" autocomplete="off" aria-label="Custom resolution, width:height" title="width:height, -2 keeps the aspect ratio" aria-describedby="config-recording-scale-error" hidden>
+                                <p class="config-error" id="config-recording-scale-error" hidden></p>
+                            </div>
+                        </div>
+                        <div class="config-field" data-field="RECORDING_CRF">
+                            <div class="config-label">
+                                <label for="config-recording-crf">Quality (CRF)</label>
+                                <p class="config-hint" id="config-recording-crf-hint">For playing in the browser. Lower is better quality and larger files.</p>
+                            </div>
+                            <div class="config-control">
+                                <div class="config-range">
+                                    <input id="config-recording-crf" type="range" min="0" max="51" step="1" aria-describedby="config-recording-crf-hint config-recording-crf-error">
+                                    <output id="config-recording-crf-value" for="config-recording-crf"></output>
+                                </div>
+                                <p class="config-error" id="config-recording-crf-error" hidden></p>
+                            </div>
+                        </div>
                         <div class="config-field" data-field="RECORDING_HWACCEL">
                             <div class="config-label">
                                 <label for="config-recording-hwaccel">Hardware acceleration</label>
@@ -413,7 +445,7 @@
             <div class="modal-header">
                 <h2 id="event-popup-title"></h2>
                 <div class="event-popup-actions">
-                    <button id="event-popup-download" class="event-popup-icon" title="Download recording" aria-label="Download recording" hidden>
+                    <button id="event-popup-download" class="event-popup-icon" title="Download original recording (H.265 needs a player that supports it)" aria-label="Download original recording" hidden>
                         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
                     </button>
                     <button type="button" class="modal-close" id="event-popup-close" title="Close" aria-label="Close">

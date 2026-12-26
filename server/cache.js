@@ -24,7 +24,7 @@ const RECORDING_DIR = path.join(utils.dataDir, 'event-recordings');
 // "bytes" is counted along and corrected by every scan
 const areas = {
     images: { dirs: [THUMB_DIR, CROP_DIR], pattern: /^\d+\.jpg$/, share: 0.25, limit: Infinity, bytes: 0 },
-    recordings: { dirs: [RECORDING_DIR], pattern: /^\d+\.mp4$/, share: 0.75, limit: Infinity, bytes: 0 }
+    recordings: { dirs: [RECORDING_DIR], pattern: /^\d+(\.h26[45])?\.mp4$/, share: 0.75, limit: Infinity, bytes: 0 }
 };
 
 /**

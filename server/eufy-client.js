@@ -1337,6 +1337,6 @@ module.exports = {
     stopStreamForDevice,
     getEventThumbnail: (recordId) => events.getThumbnail(recordId),
     getEventCropPicture: (pictureId) => events.getCropPicture(pictureId),
-    getEventRecording: (recordId) => events.getRecording(recordId),
+    getEventRecording: (recordId, original) => events.getRecording(recordId, original),
     close
 };

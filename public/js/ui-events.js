@@ -465,13 +465,14 @@ function uiEventsRecordingBusy(busy) {
  * Make sure the server holds the recording of an event. The first request waits until the station sent it,
  * so the state is shown while loading (details: uiEventsOnRecordingProgress). A one-byte request: the file itself is fetched by the player / download.
  * @param {Object} event - Event of the popup
+ * @param {boolean} [original] - The original of the camera instead of the version for the browser
  * @returns {Promise<boolean>} True if the recording is available and the popup still shows the event
  */
-async function uiEventsPrepareRecording(event) {
+async function uiEventsPrepareRecording(event, original = false) {
     uiEventsRecordingBusy(true);
     uiEventsRecordingStatus('Loading recording from the station…');
     try {
-        const response = await fetch(uiEventsVideoUrl(event), { headers: { Range: 'bytes=0-0' } });
+        const response = await fetch(uiEventsVideoUrl(event) + (original ? '?original=1' : ''), { headers: { Range: 'bytes=0-0' } });
         if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
         if (response.body) response.body.cancel().catch(() => { });
     } catch (error) {
@@ -504,17 +505,18 @@ async function uiEventsPlayRecording() {
 }
 
 /**
- * Save the recording of the event in the popup as MP4 file (works without playing it).
+ * Save the recording of the event in the popup as MP4 file (works without playing it): the original of the camera,
+ * so an H.265 recording needs no conversion and loses no quality.
  * The server sends it as attachment, so the page stays where it is - also when the stream server is
  * another origin, where the download attribute of a link would be ignored.
  */
 async function uiEventsDownloadRecording() {
     const event = eventsShown[popupIndex];
-    if (!event || !event.hasRecording || !await uiEventsPrepareRecording(event)) return;
+    if (!event || !event.hasRecording || !await uiEventsPrepareRecording(event, true)) return;
 
     const name = `${event.deviceSn}_${String(event.start || event.recordId).replace(/[^0-9]/g, '')}`;
     const link = document.createElement('a');
-    link.href = `${uiEventsVideoUrl(event)}?download=${encodeURIComponent(name)}`;
+    link.href = `${uiEventsVideoUrl(event)}?original=1&download=${encodeURIComponent(name)}`;
     link.download = `${name}.mp4`;
     document.body.appendChild(link);
     link.click();

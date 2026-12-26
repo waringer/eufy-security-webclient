@@ -19,7 +19,9 @@ const CONFIG_EFFECTS = {
  * - fallback: shown when the server does not send the option
  * - effect: key of CONFIG_EFFECTS
  * - check(value): error message or undefined
- * - read() / write(value): only for inputs that are not a plain value or checkbox
+ * - scale: select of common sizes with a text input "<id>-custom" for everything else
+ * - range: slider whose value is shown in the element "<id>-value"
+ * - read(): only for inputs that are not a plain value or checkbox
  * - local: setting of this browser, never sent to the server
  */
 const configFields = [
@@ -32,15 +34,10 @@ const configFields = [
         check: (value) => /^[A-Z]{2}$/.test(value) ? undefined : 'Enter two letters, e.g. DE'
     },
     {
-        key: 'VIDEO_SCALE', id: 'config-video-scale', effect: 'video',
-        read: uiConfigReadScale,
-        write: uiConfigWriteScale,
-        check: (value) => {
-            const custom = document.getElementById('config-video-scale').value === 'custom';
-            return (value || !custom) && /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(value) ? undefined : 'Enter width:height, e.g. 1280:-2';
-        }
+        key: 'VIDEO_SCALE', id: 'config-video-scale', effect: 'video', scale: true,
+        check: (value) => uiConfigCheckScale('config-video-scale', value)
     },
-    { key: 'TRANSCODING_CRF', id: 'config-transcoding-crf', fallback: '23', effect: 'video' },
+    { key: 'TRANSCODING_CRF', id: 'config-transcoding-crf', fallback: '23', effect: 'video', range: true },
     { key: 'HWACCEL', id: 'config-hwaccel', fallback: 'none', effect: 'video' },
     { key: 'TRANSCODING_PRESET', id: 'config-transcoding-preset', fallback: 'ultrafast', effect: 'video', softwareOnly: true },
     {
@@ -48,6 +45,11 @@ const configFields = [
         check: (value) => uiConfigCheckNumber(value, 0, 64)
     },
     { key: 'FFMPEG_SHORT_KEYFRAMES', id: 'config-short-keyframes', effect: 'video' },
+    {
+        key: 'RECORDING_SCALE', id: 'config-recording-scale', scale: true,
+        check: (value) => uiConfigCheckScale('config-recording-scale', value)
+    },
+    { key: 'RECORDING_CRF', id: 'config-recording-crf', fallback: '23', range: true },
     { key: 'RECORDING_HWACCEL', id: 'config-recording-hwaccel', fallback: 'none' },
     { key: 'RECORDING_PRESET', id: 'config-recording-preset', fallback: 'veryfast' },   // also used when VAAPI fails: never disabled
     { key: 'CACHE_MAX_MB', id: 'config-cache-max-mb', check: (value) => uiConfigCheckNumber(value, 100, 1000000) },
@@ -75,17 +77,23 @@ function uiConfigCheckNumber(value, min, max) {
 
 /**
  * Resolution: the select offers common sizes, everything else is entered as text
+ * @param {string} id - Id of the select
  */
-function uiConfigReadScale() {
-    const select = document.getElementById('config-video-scale');
-    return select.value === 'custom' ? document.getElementById('config-video-scale-custom').value.trim() : select.value;
+function uiConfigReadScale(id) {
+    const select = document.getElementById(id);
+    return select.value === 'custom' ? document.getElementById(`${id}-custom`).value.trim() : select.value;
 }
 
-function uiConfigWriteScale(value) {
-    const select = document.getElementById('config-video-scale');
+function uiConfigCheckScale(id, value) {
+    const custom = document.getElementById(id).value === 'custom';
+    return (value || !custom) && /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(value) ? undefined : 'Enter width:height, e.g. 1280:-2';
+}
+
+function uiConfigWriteScale(id, value) {
+    const select = document.getElementById(id);
     const isListed = [...select.options].some(option => option.value === value && value !== 'custom');
     select.value = isListed ? value : 'custom';
-    document.getElementById('config-video-scale-custom').value = value;
+    document.getElementById(`${id}-custom`).value = value;
 }
 
 /**
@@ -95,6 +103,7 @@ function uiConfigWriteScale(value) {
  */
 function uiConfigRead(field) {
     if (field.read) return field.read();
+    if (field.scale) return uiConfigReadScale(field.id);
     const input = document.getElementById(field.id);
     return input.type === 'checkbox' ? input.checked : input.value;
 }
@@ -105,7 +114,7 @@ function uiConfigRead(field) {
  * @param {*} value - Value of the configuration
  */
 function uiConfigWrite(field, value) {
-    if (field.write) return field.write(String(value));
+    if (field.scale) return uiConfigWriteScale(field.id, String(value));
     const input = document.getElementById(field.id);
     if (input.type === 'checkbox') input.checked = value === true;
     else input.value = String(value);
@@ -125,7 +134,7 @@ function uiConfigChangedFields() {
  */
 function uiConfigInput(field) {
     const input = document.getElementById(field.id);
-    return field.key === 'VIDEO_SCALE' && input.value === 'custom' ? document.getElementById('config-video-scale-custom') : input;
+    return field.scale && input.value === 'custom' ? document.getElementById(`${field.id}-custom`) : input;
 }
 
 /**
@@ -206,8 +215,10 @@ function uiConfigAskDiscard(ask) {
  * Update everything that depends on the input: dependent fields, change marks and footer
  */
 function uiConfigUpdate() {
-    document.getElementById('config-transcoding-crf-value').textContent = document.getElementById('config-transcoding-crf').value;
-    document.getElementById('config-video-scale-custom').hidden = document.getElementById('config-video-scale').value !== 'custom';
+    for (const { id, range, scale } of configFields) {
+        if (range) document.getElementById(`${id}-value`).textContent = document.getElementById(id).value;
+        if (scale) document.getElementById(`${id}-custom`).hidden = document.getElementById(id).value !== 'custom';
+    }
 
     // Options of the software encoder
     const hardware = document.getElementById('config-hwaccel').value !== 'none';

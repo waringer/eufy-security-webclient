@@ -40,7 +40,9 @@ const SAFE_TRANSCODING_VALUES = {
     VIDEO_SCALE: '1280:-2',
     FFMPEG_THREADS: '4',
     FFMPEG_SHORT_KEYFRAMES: false,
-    RECORDING_PRESET: 'veryfast'
+    RECORDING_PRESET: 'veryfast',
+    RECORDING_SCALE: '1280:-2',
+    RECORDING_CRF: '23'
 };
 const warnedValues = new Set();   // options already reported as invalid (the configuration is loaded often)
 
@@ -78,6 +80,8 @@ const DEFAULT_CONFIG = {
     HWACCEL_DEVICE: process.env.HWACCEL_DEVICE || '/dev/dri/renderD128',             // VAAPI render device
     RECORDING_HWACCEL: process.env.RECORDING_HWACCEL || 'none',                      // The same for the conversion of event recordings
     RECORDING_PRESET: process.env.RECORDING_PRESET || 'veryfast',                    // libx264 preset for event recordings
+    RECORDING_SCALE: process.env.RECORDING_SCALE ?? '1280:-2',                       // Video scaling of converted recordings (empty = original size)
+    RECORDING_CRF: process.env.RECORDING_CRF || '23',                                // Quality of converted recordings (CRF / QP)
     LOG_LEVEL: parseLogLevel(process.env.LOGGINGLEVEL, 2),                           // Server log level (0-4)
     FFMPEG_LOG_LEVEL: process.env.FFMPEG_MINLOGLEVEL || 'warning',                   // ffmpeg log level
     SDK_LOG_LEVEL: 'off',                                                            // Eufy SDK log level
@@ -251,7 +255,7 @@ function parseCacheLimit(value, fallback) {
 
 /**
  * Parse Transcoding Value
- * Checks an option that is passed to ffmpeg. VIDEO_SCALE becomes part of a filter graph, where anything but plain
+ * Checks an option that is passed to ffmpeg. A scale becomes part of a filter graph, where anything but plain
  * numbers could add further filters (which can read and write files).
  * @param {string} key - Key of SAFE_TRANSCODING_VALUES
  * @param {*} value - Configured value
@@ -266,10 +270,12 @@ function parseTranscodingValue(key, value) {
     const text = String(value).trim();
     const isNumber = (max) => /^\d{1,2}$/.test(text) && Number(text) <= max;
     switch (key) {
-        case 'VIDEO_SCALE': return /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(text) ? text : undefined;   // empty = no scaling
+        case 'VIDEO_SCALE':
+        case 'RECORDING_SCALE': return /^(-?\d{1,5}(:-?\d{1,5})?)?$/.test(text) ? text : undefined;   // empty = no scaling
         case 'TRANSCODING_PRESET':
         case 'RECORDING_PRESET': return TRANSCODING_PRESETS.includes(text) ? text : undefined;
-        case 'TRANSCODING_CRF': return isNumber(51) ? text : undefined;
+        case 'TRANSCODING_CRF':
+        case 'RECORDING_CRF': return isNumber(51) ? text : undefined;
         case 'FFMPEG_THREADS': return isNumber(64) ? text : undefined;                             // 0 = automatic
         default: return undefined;
     }

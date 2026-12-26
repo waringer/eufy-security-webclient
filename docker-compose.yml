@@ -30,6 +30,8 @@ services:
       # OPTIONAL: Intel GPU hardware acceleration (also enable the devices section below)
       # HWACCEL: vaapi                   # none | vaapi (live video)
       # RECORDING_HWACCEL: vaapi         # none | vaapi (event recordings)
+      # RECORDING_SCALE: '1280:-2'       # Size of event recordings played in the browser ('' = original)
+      # RECORDING_CRF: 23                # Quality of event recordings played in the browser
       # LIBVA_DRIVER_NAME: i965          # only for older GPUs (e.g. Braswell, Haswell)
     # devices:
     #   - /dev/dri:/dev/dri

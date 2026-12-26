@@ -87,7 +87,7 @@ The image `ghcr.io/waringer/eufy-security-webclient` is built by GitHub Actions 
 |-----|---------|
 | `latest` | Newest release |
 | `X.Y` (e.g. `0.8`) | Newest release of this version line |
-| `X.Y.Z` (e.g. `0.8.3`) | Exactly this release |
+| `X.Y.Z` (e.g. `0.8.4`) | Exactly this release |
 
 The `arm64` image only gets an automatic start and transcoding test, it has not been tried on real devices. It has no hardware acceleration, so weak ARM boards may be too slow for live video.
 
@@ -157,6 +157,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
   "HWACCEL": "none",
   "RECORDING_HWACCEL": "none",
   "RECORDING_PRESET": "veryfast",
+  "RECORDING_SCALE": "1280:-2",
+  "RECORDING_CRF": "23",
   "LOG_LEVEL": 2,
   "FFMPEG_LOG_LEVEL": "warning",
   "SDK_LOG_LEVEL": "off",
@@ -180,6 +182,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | HWACCEL                 | none                   | Hardware acceleration of the live video: `none` (libx264) or `vaapi` (Intel GPU, see below) |
 | RECORDING_HWACCEL       | none                   | The same for the conversion of H.265 event recordings to H.264 |
 | RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
+| RECORDING_SCALE         | 1280:-2                | ffmpeg video scaling of event recordings converted for the browser; empty = original size |
+| RECORDING_CRF           | 23                     | Quality of event recordings converted for the browser (CRF, with VAAPI the quantizer) |
 | LOG_LEVEL               | 2 (or `LOGGINGLEVEL`)  | Server log level (0=error, 1=warn, 2=info, 3=debug, 4=trace; 4 also writes a detailed ffmpeg log to `data/ffmpeg-logs`, at most 50 MB) |
 | FFMPEG_LOG_LEVEL        | warning (or `FFMPEG_MINLOGLEVEL`) | ffmpeg log level (quiet ... trace) |
 | SDK_LOG_LEVEL           | off                    | Eufy SDK log level (off, error, warn, info, debug) |
@@ -198,6 +202,8 @@ Configuration is managed through `data/config.json`. Create this file before fir
 | HWACCEL                 | none                   | Hardware acceleration of the live video (`none` / `vaapi`) |
 | RECORDING_HWACCEL       | none                   | Hardware acceleration of the conversion of event recordings (`none` / `vaapi`) |
 | RECORDING_PRESET        | veryfast               | ffmpeg preset for the conversion of event recordings with libx264 |
+| RECORDING_SCALE         | 1280:-2                | ffmpeg video scaling of event recordings converted for the browser; empty = original size |
+| RECORDING_CRF           | 23                     | Quality of event recordings converted for the browser (CRF, with VAAPI the quantizer) |
 | HWACCEL_DEVICE          | /dev/dri/renderD128    | VAAPI render device |
 | LIBVA_DRIVER_NAME       | (auto)                 | VAAPI driver; set `i965` for older Intel GPUs (e.g. Braswell, Haswell) |
 | FFMPEG_MINLOGLEVEL      | warning                | Initial ffmpeg log level; `FFMPEG_LOG_LEVEL` in the configuration takes precedence |
@@ -224,7 +230,7 @@ On weak CPUs (e.g. Celeron/Atom without AVX) decoding the H.265 stream of the ca
 
 With VAAPI, `TRANSCODING_CRF` is used as constant quantizer (`-qp`); `TRANSCODING_PRESET` and `FFMPEG_THREADS` have no effect. The Docker image contains the Intel drivers (x86_64 only).
 
-Event recordings have their own setting: `RECORDING_HWACCEL=vaapi` converts H.265 recordings on the GPU, in full resolution. If the GPU cannot do it, the server logs a warning and converts with libx264 (`RECORDING_PRESET`, `FFMPEG_THREADS`). The server log names the encoder that was used. A change applies to the next recording that is not cached yet and does not interrupt the live video.
+Event recordings have their own setting: `RECORDING_HWACCEL=vaapi` converts H.265 recordings on the GPU. If the GPU cannot do it, the server logs a warning and converts with libx264 (`RECORDING_PRESET`, `FFMPEG_THREADS`). The server log names the encoder that was used. A smaller `RECORDING_SCALE` shortens the conversion, a higher `RECORDING_CRF` makes the files smaller; the download is always the original. Changes apply to recordings that were not converted yet and do not interrupt the live video.
 
 Tested with a Celeron N3150 (Braswell, i965 driver): `VIDEO_SCALE` `1152:-2` (half the camera resolution) runs with low CPU load.
 
@@ -279,10 +285,10 @@ The "Events" view shows the events of the selected camera that are stored on its
 - **One day at a time**: step a day or a week back and forth, jump to today or reload the list
 - **Each event** shows its thumbnail, start time, duration and what was detected, e.g. `Person, Pet` or `Person (Alex)` for a recognised person
 - **Click an event** to open its image in a popup; the detection pictures (the parts of the image the AI recognised something in) are shown below it. The arrow keys or the buttons step through the events of the day, Escape closes the popup
-- **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves it as MP4. The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4. Meanwhile the popup shows what the server is doing (waiting for other requests of the station, loading, converting H.265 to H.264) and how far it is; the server log tells how long each step took
+- **Recording**: events with a recording on the station are marked with ▶ in the list. In the popup, the play button on the image (or a click on the image) plays it, the download icon next to the close cross saves the original of the camera as MP4. An H.265 recording is not converted for the download, so it is available much sooner, smaller and in full quality, but the player has to support H.265 (e.g. VLC). The first request takes a few seconds, because the station sends the recording at about twice real time and the server then packs it into an MP4. Meanwhile the popup shows what the server is doing (waiting for other requests of the station, loading, converting H.265 to H.264) and how far it is; the server log tells how long each step took
 - **Live update**: while the list of today is shown, it reloads in the background when a new event of that camera arrives (several times, because the station completes an event only after its recording has ended)
 
-The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings` (H.265 recordings are converted to H.264 so every browser can play them).
+The event history and the pictures are read from the station over P2P and cached in `data/event-thumbs` and `data/event-crops`. Recordings are cached in `data/event-recordings`: the original, and for an H.265 recording that was played also its H.264 version, because not every browser can play H.265.
 
 The cache is limited to `CACHE_MAX_MB` (default 1 GB): a quarter for the pictures, the rest for the recordings. When a part is full, its oldest files are deleted; they are read from the station again when needed, as long as it still has the event. While a recording is prepared, its temporary files need additional space.
 
@@ -314,7 +320,7 @@ With a [login](#security) all endpoints except `/health` need HTTP Basic authent
 - **GET /:serialNumber.mp4**: Video transcoding stream endpoint (e.g., `/T8410P11234567890.mp4`)
 - **GET /event-thumb/:recordId**: JPEG thumbnail of an event (only for events of a list the server delivered)
 - **GET /event-crop/:pictureId**: JPEG detection picture of an event (only for events of a list the server delivered)
-- **GET /event-video/:recordId**: MP4 recording of an event, with Range support for seeking; `?download=<name>` sends it as file `<name>.mp4` (only for events of a list the server delivered; at most 120 requests per minute and client, see `RECORDING_RATE_LIMIT`)
+- **GET /event-video/:recordId**: MP4 recording of an event, with Range support for seeking; `?download=<name>` sends it as file `<name>.mp4`, `?original=1` delivers the video as the camera recorded it instead of H.264 (only for events of a list the server delivered; at most 120 requests per minute and client, see `RECORDING_RATE_LIMIT`)
 - **GET /disk-usage**: Usage of the data folder per area with its limit, and free space of the disk (bytes)
 - **GET /logs**: The last 1000 server log entries as text file
 - **Static files**: All files in `/public` are served at the root path

@@ -113,6 +113,7 @@ function initRestServer() {
      * Route: GET /event-video/:recordId
      *
      * MP4 of an event recording stored on the station (HomeBase 2 / 3, downloaded over P2P, cached on disk).
+     * H.264 for the browser, with ?original the video as the camera recorded it (H.265 is not converted).
      * The first request waits for the download; Range requests (seeking) are answered from the cached file.
      * Only record ids of event lists this server delivered are known.
      */
@@ -136,7 +137,7 @@ function initRestServer() {
         }
 
         try {
-            const file = await eufy.getEventRecording(recordId);
+            const file = await eufy.getEventRecording(recordId, req.query.original !== undefined);
             if (!file) return res.status(404).send('No recording for this event');
 
             res.set('Cache-Control', 'private, max-age=86400, immutable');   // a record id never changes its recording
@@ -366,7 +367,7 @@ function initRestServer() {
 
         // Whitelist of allowed configuration keys for security
         const allowedKeys = ['EUFY_CONFIG', 'TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
-            'HWACCEL', 'RECORDING_HWACCEL', 'RECORDING_PRESET', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
+            'HWACCEL', 'RECORDING_HWACCEL', 'RECORDING_PRESET', 'RECORDING_SCALE', 'RECORDING_CRF', 'LOG_LEVEL', 'FFMPEG_LOG_LEVEL', 'SDK_LOG_LEVEL', 'CACHE_MAX_MB'];
         // Log levels and hardware acceleration must be one of the known values
         const validValues = {
             HWACCEL: ['none', 'vaapi'],
@@ -381,7 +382,8 @@ function initRestServer() {
             newConfig.CACHE_MAX_MB = utils.parseCacheLimit(newConfig.CACHE_MAX_MB, null);
             if (newConfig.CACHE_MAX_MB === null) invalid.push('CACHE_MAX_MB');
         }
-        for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES', 'RECORDING_PRESET']) {
+        for (const key of ['TRANSCODING_PRESET', 'TRANSCODING_CRF', 'VIDEO_SCALE', 'FFMPEG_THREADS', 'FFMPEG_SHORT_KEYFRAMES',
+            'RECORDING_PRESET', 'RECORDING_SCALE', 'RECORDING_CRF']) {
             if (!(key in newConfig)) continue;
             newConfig[key] = utils.parseTranscodingValue(key, newConfig[key]);
             if (newConfig[key] === undefined) invalid.push(key);
